@@ -8,11 +8,13 @@ the text - which is why nothing here treats "SMTP accepted it" as proof of
 delivery.
 """
 import json
+import os
 import smtplib
 import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
+import time
 from email.message import EmailMessage
 
 # Carrier SMS gateways. Append the 10-digit number: 2035551234@vtext.com
@@ -96,13 +98,43 @@ def build_recipients(cfg):
     return unique, problems
 
 
-def send_pushover(cfg, title, body):
-    """Push via Pushover. Returns (ok, detail).
+MAX_ATTACHMENT_BYTES = 2_500_000      # Pushover's documented limit
+
+
+def _multipart(fields, filename, blob, content_type="image/png"):
+    """Build a multipart/form-data body using only the standard library.
+
+    Pushover accepts image attachments only as multipart, and pulling in an
+    HTTP library for one request would undo the point of having no
+    dependencies.
+    """
+    boundary = "----CheetahMon%d" % int(time.time() * 1000)
+    parts = []
+    for k, v in fields.items():
+        parts.append(("--%s\r\n" % boundary).encode())
+        parts.append(('Content-Disposition: form-data; name="%s"\r\n\r\n' % k).encode())
+        parts.append(("%s\r\n" % v).encode())
+    parts.append(("--%s\r\n" % boundary).encode())
+    parts.append(('Content-Disposition: form-data; name="attachment"; filename="%s"\r\n'
+                  % filename).encode())
+    parts.append(("Content-Type: %s\r\n\r\n" % content_type).encode())
+    parts.append(blob)
+    parts.append(b"\r\n")
+    parts.append(("--%s--\r\n" % boundary).encode())
+    return b"".join(parts), "multipart/form-data; boundary=%s" % boundary
+
+
+def send_pushover(cfg, title, body, attachment=None):
+    """Push via Pushover, optionally with an image. Returns (ok, detail).
 
     Preferred over carrier gateways because delivery is a push to the app,
     so no carrier spam filter sits in the path. Priority 1 ("high") bypasses
     the phone's quiet hours, which is the point for a recording that died
     overnight.
+
+    `attachment` is a path to a PNG. A camera alert that arrives with a
+    picture of what the camera is seeing can be judged from the phone; one
+    that arrives as a number cannot.
     """
     p = cfg.get("pushover") or {}
     if not p.get("enabled"):
@@ -113,6 +145,23 @@ def send_pushover(cfg, title, body):
         return False, "pushover enabled but token/user_keys missing"
 
     priority = int(p.get("priority", 1))
+
+    blob = None
+    if attachment:
+        try:
+            size = os.path.getsize(attachment)
+            if size > MAX_ATTACHMENT_BYTES:
+                notes_prefix = "attachment %.1f MB over limit, sent without it; " % (size / 1e6)
+            else:
+                with open(attachment, "rb") as fh:
+                    blob = fh.read()
+                notes_prefix = ""
+        except OSError as exc:
+            blob = None
+            notes_prefix = "attachment unreadable (%s); " % exc
+    else:
+        notes_prefix = ""
+
     ok_any = False
     notes = []
     for user in users:
@@ -130,15 +179,21 @@ def send_pushover(cfg, title, body):
             fields["expire"] = int(p.get("expire_seconds", 3600))
         if p.get("sound"):
             fields["sound"] = p["sound"]
-        data = urllib.parse.urlencode(fields).encode("utf-8")
-        req = urllib.request.Request("https://api.pushover.net/1/messages.json", data=data)
+        if blob:
+            data, ctype = _multipart(fields, os.path.basename(attachment), blob)
+            req = urllib.request.Request("https://api.pushover.net/1/messages.json",
+                                         data=data, headers={"Content-Type": ctype})
+        else:
+            data = urllib.parse.urlencode(fields).encode("utf-8")
+            req = urllib.request.Request("https://api.pushover.net/1/messages.json",
+                                         data=data)
         tag = user[:6] + "..."
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
             if payload.get("status") == 1:
                 ok_any = True
-                notes.append("pushover->%s ok" % tag)
+                notes.append("pushover->%s ok%s" % (tag, " +image" if blob else ""))
             else:
                 notes.append("pushover->%s rejected: %s"
                              % (tag, "; ".join(payload.get("errors", ["unknown"]))))
@@ -147,11 +202,16 @@ def send_pushover(cfg, title, body):
             notes.append("pushover->%s HTTP %s: %s" % (tag, exc.code, detail))
         except Exception as exc:
             notes.append("pushover->%s %s: %s" % (tag, type(exc).__name__, exc))
-    return ok_any, "; ".join(notes)
+    return ok_any, notes_prefix + "; ".join(notes)
 
 
-def send_email(cfg, subject, body):
-    """SMTP delivery, including carrier email-to-SMS. Returns (ok, detail)."""
+def send_email(cfg, subject, body, attachment=None):
+    """SMTP delivery, including carrier email-to-SMS. Returns (ok, detail).
+
+    An image is attached when given. Pushover's email gateway forwards an
+    attached image into the push, so alerts carry a picture even without the
+    API token. Carrier SMS gateways simply drop it, which is harmless.
+    """
     if not cfg.get("smtp_host"):
         return None, None
     to, bad = build_recipients(cfg)
@@ -166,6 +226,15 @@ def send_email(cfg, subject, body):
     msg["From"] = cfg["smtp_from"]
     msg["To"] = ", ".join(to)
     msg.set_content(body)
+
+    if attachment:
+        try:
+            if os.path.getsize(attachment) <= MAX_ATTACHMENT_BYTES:
+                with open(attachment, "rb") as fh:
+                    msg.add_attachment(fh.read(), maintype="image", subtype="png",
+                                       filename=os.path.basename(attachment))
+        except OSError:
+            pass            # an alert without its picture still beats no alert
 
     host = cfg["smtp_host"]
     port = int(cfg.get("smtp_port", 587))
@@ -190,7 +259,7 @@ def send_email(cfg, subject, body):
         return False, "email %s: %s%s" % (type(exc).__name__, exc, note)
 
 
-def send(cfg, subject, body):
+def send(cfg, subject, body, attachment=None):
     """Deliver one alert over every configured channel.
 
     Channels are deliberately independent and run in parallel rather than as
@@ -202,7 +271,7 @@ def send(cfg, subject, body):
     results = []
     statuses = []
     for fn in (send_pushover, send_email):
-        ok, detail = fn(cfg, subject, body)
+        ok, detail = fn(cfg, subject, body, attachment)
         if ok is None:
             continue            # channel not configured
         statuses.append(ok)

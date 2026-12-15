@@ -8,7 +8,7 @@ import json
 import os
 import time
 
-from . import archive, camera, ncs, notify, paths, signalstats, videocheck
+from . import archive, camera, ncs, notify, paths, plot, signalstats, videocheck
 
 # Set by configure() before any check runs; the runtime files sit beside
 # whichever config.json was chosen, so one checkout can serve several rigs.
@@ -792,18 +792,26 @@ def check_camera(cfg, state, quiet=False):
                 # must never be forgiven, however gradual), while sudden change
                 # is judged against the PREVIOUS chunk, where slow drift
                 # cancels out and only an abrupt event stands out.
+                # Measured over the WALL, not the edges. The edge mask contains
+                # the rod and the tether, which sit exactly where the animal
+                # lives, so an animal simply waking up and moving drove this to
+                # 7.2 while the wall stayed at 0.61. The wall is the part of
+                # the scene the animal cannot occupy, so change there means
+                # something happened to the view rather than inside it.
+                wall_w = bytes(1 if m == 1 else 0 for m in mask)
                 prev = cstate.get("previous")
                 sad_prev = None
                 if prev and prev.get("stem") != stem:
                     pstatic = _unb64(prev["static"])
-                    _, _, pbest, sad_prev = videocheck.best_shift(
-                        pstatic, static, w, h,
-                        cfg["camera"]["video"]["max_shift_px"], weight=edge_w)
+                    sad_prev = videocheck.masked_sad(pstatic, static, wall_w)
+                sad_ref_wall = videocheck.masked_sad(rstatic, static, wall_w)
 
-                lines.append("camera: %s vs ref %s  shift=(%+d,%+d) sad_ref=%.1f "
-                             "(best %.1f) sad_prev=%s bright=x%.3f contrast=x%.3f"
+                lines.append("camera: %s vs ref %s  shift=(%+d,%+d) edge_sad=%.1f "
+                             "(best %.1f) wall_ref=%.2f wall_prev=%s "
+                             "bright=x%.3f contrast=x%.3f"
                              % (stem[-19:], ref["stem"][-19:], dx, dy, sad_zero, sad_best,
-                                ("%.1f" % sad_prev) if sad_prev is not None else "-",
+                                sad_ref_wall,
+                                ("%.2f" % sad_prev) if sad_prev is not None else "-",
                                 bright, contrast))
 
                 # A bump moves the whole scene coherently: the difference at
@@ -833,11 +841,11 @@ def check_camera(cfg, state, quiet=False):
                     lines.append("camera: shift (%+d,%+d) seen once - waiting for the "
                                  "next chunk to confirm before alerting" % (dx, dy))
                 elif sad_prev is not None and sad_prev > th["scene_sad_max"]:
-                    problems["cam_scene"] = ("camera scene changed abruptly "
+                    problems["cam_scene"] = ("camera background changed abruptly "
                                              "(diff %.1f vs previous chunk)" % sad_prev)
-                elif sad_zero > th["scene_sad_ref_max"]:
-                    problems["cam_drift"] = ("camera view has drifted far from session "
-                                             "start (diff %.1f)" % sad_zero)
+                elif sad_ref_wall > th["scene_sad_ref_max"]:
+                    problems["cam_drift"] = ("camera background has drifted from session "
+                                             "start (diff %.1f)" % sad_ref_wall)
                 if not (th["bright_lo"] <= bright <= th["bright_hi"]):
                     problems["cam_bright"] = ("camera view brightness x%.2f of start "
                                               "- lens covered?" % bright)
@@ -845,8 +853,49 @@ def check_camera(cfg, state, quiet=False):
                     problems["cam_contrast"] = ("camera view contrast x%.2f of start "
                                                 "- lens covered or defocused?" % contrast)
 
+                # Any camera fault gets a picture. "Has the camera moved or is
+                # that just the animal?" is unanswerable from a number on a
+                # phone, and obvious from the difference panel.
+                if any(k.startswith("cam_") for k in problems):
+                    outdir = os.path.dirname(STATE_PATH or ".")
+                    out = os.path.join(outdir, "last_camera_alert.png")
+                    # Difference is computed on the static frames the checks
+                    # use; the two photographs are real frames, because a
+                    # person needs to recognise the scene, not the algorithm's
+                    # working image.
+                    dpath = os.path.join(outdir, "_camdiff.pgm")
+                    d = bytearray(w * h)
+                    for i in range(w * h):
+                        v = abs(rstatic[i] - static[i]) * 4
+                        d[i] = 255 if v > 255 else v
+                    videocheck.write_pgm(dpath, bytes(d), w, h)
+                    # Prefer the immediately preceding chunk, so BEFORE/AFTER
+                    # brackets the moment. Fall back to the session reference
+                    # when there is no previous chunk, or when it would be the
+                    # same file - comparing a chunk with itself shows nothing.
+                    before_vid = (prev or {}).get("video")
+                    before_lbl = (prev or {}).get("stem", "")
+                    if not before_vid or before_vid == target["video"]:
+                        before_vid = ref_target.get("video")
+                        before_lbl = ref.get("stem", "")
+                    before_lbl = (before_lbl or "start")[-8:]
+                    img, perr = plot.render_camera_alert(
+                        cfg["camera"]["ffmpeg"], out, before_vid, target["video"],
+                        "BEFORE  " + before_lbl, "AFTER  " + stem[-8:],
+                        diff_pgm=dpath)
+                    try:
+                        os.remove(dpath)
+                    except OSError:
+                        pass
+                    if img:
+                        cstate["alert_image"] = img
+                        lines.append("camera: alert image -> %s" % os.path.basename(img))
+                    elif perr:
+                        lines.append("camera: alert image failed (%s)" % perr[:80])
+
             # Remember this chunk as the neighbour for the next comparison.
-            cstate["previous"] = {"stem": stem, "static": _b64(static)}
+            cstate["previous"] = {"stem": stem, "static": _b64(static),
+                                  "video": target["video"]}
 
     cstate["last_checked_stem"] = stem
     cstate["last_sync_metrics"] = metrics
@@ -866,28 +915,107 @@ def reconcile(cfg, state, problems):
         rec = active.get(key)
         if rec is None:
             active[key] = {"first": now, "last_notified": now, "text": text}
-            fresh.append(text)
+            fresh.append((key, text))
         elif now - rec["last_notified"] >= renotify:
             rec["last_notified"] = now
             rec["text"] = text
-            repeat.append(text)
+            repeat.append((key, text))
 
     cleared = []
     for key in list(active):
         if key not in problems:
-            cleared.append(active[key]["text"])
+            cleared.append((key, active[key]["text"]))
             del active[key]
 
     return fresh, repeat, cleared
 
 
-def compose(fresh, repeat, cleared, stamp):
+AMPLITUDE_KEYS = ("dead", "drop", "rise", "rail", "line", "desync")
+
+
+def _ffmpeg(cfg):
+    tool = (cfg.get("camera") or {}).get("ffmpeg")
+    return tool or paths.find_tool(None, "ffmpeg")
+
+
+def build_amplitude_evidence(cfg, state, problems):
+    """Plot channel amplitude over the last hour for a recording alert.
+
+    An alert says a channel is at 33% of baseline. The plot says whether it
+    has been there for forty minutes or for one window, and whether the other
+    channels moved with it. Those are the two things that decide whether to
+    walk to the rig.
+    """
+    pcfg = cfg.get("plot") or {}
+    if not pcfg.get("enabled", True):
+        return None
+    try:
+        session = find_session(cfg["data_root"], cfg.get("session"))
+        if not session:
+            return None
+        sname = os.path.basename(session)
+        chans = active_channels(session, cfg.get("channels", "auto"),
+                                cfg.get("exclude_channels", []))
+        baselines = (state.get("sessions", {}).get(sname, {}).get("baselines")) or {}
+        if not chans or not baselines:
+            return None
+
+        flagged = set()
+        for key in problems:
+            if ":" in key and key.split(":", 1)[0] in AMPLITUDE_KEYS:
+                flagged.add(key.split(":", 1)[1])
+
+        span = pcfg.get("span_minutes", 60)
+        prof = plot.amplitude_profile(session, chans, span,
+                                      pcfg.get("points", 90))
+        if not prof:
+            return None
+        out = os.path.join(os.path.dirname(STATE_PATH or "."),
+                           "last_recording_alert.png")
+        path, err = plot.render_amplitude_plot(
+            out, _ffmpeg(cfg), prof, baselines, flagged, span,
+            cfg["thresholds"],
+            title="%s - amplitude vs baseline, last %g min" % (sname, span),
+            exempt=cfg.get("amplitude_exempt", []))
+        if err:
+            log("amplitude plot failed: %s" % err)
+        return path
+    except Exception as exc:
+        log("amplitude plot error %s: %s" % (type(exc).__name__, exc))
+        return None
+
+
+def compose(fresh, repeat, cleared, stamp, camera_keys=()):
+    """Alerts, split by what evidence answers them.
+
+    Camera faults and recording faults go out as separate messages so each can
+    carry its own picture - a scene comparison for the camera, an amplitude
+    plot for the channels. One combined message could only carry one of them.
+    Returns [(subject, body, evidence_kind)].
+    """
+    camera_keys = set(camera_keys)
+
+    def split(items):
+        cam = [t for k, t in items if k in camera_keys]
+        rig = [t for k, t in items if k not in camera_keys]
+        return cam, rig
+
+    f_cam, f_rig = split(fresh)
+    r_cam, r_rig = split(repeat)
+
     msgs = []
-    if fresh or repeat:
-        items = fresh + ["(ongoing) " + r for r in repeat]
-        msgs.append(("CheetahMon ALERT", "%s ALERT\n%s" % (stamp, "\n".join(items))))
+    for label, fr, rp, kind in (("camera", f_cam, r_cam, "camera"),
+                                ("recording", f_rig, r_rig, "recording")):
+        if not fr and not rp:
+            continue
+        items = fr + ["(ongoing) " + r for r in rp]
+        msgs.append(("CheetahMon %s ALERT" % label,
+                     "%s %s ALERT\n%s" % (stamp, label.upper(), "\n".join(items)),
+                     kind))
     if cleared:
-        msgs.append(("CheetahMon OK", "%s recovered\n%s" % (stamp, "\n".join(cleared))))
+        texts = [t for _k, t in cleared]
+        msgs.append(("CheetahMon OK", "%s recovered\n%s" % (stamp, "\n".join(texts)),
+                     None))
     return msgs
 
 
@@ -909,15 +1037,27 @@ def run_once(cfg, state, send=True, quiet=False):
 
     fresh, repeat, cleared = reconcile(cfg, state, problems)
     stamp = dt.datetime.now().strftime("%m-%d %H:%M")
-    messages = compose(fresh, repeat, cleared, stamp)
+    cam_keys = [k for k in problems if k.startswith("cam_")]
+    raw = compose(fresh, repeat, cleared, stamp, camera_keys=cam_keys)
+
+    # Each kind of alert carries the picture that answers it: a scene
+    # comparison for the camera, an amplitude plot for the channels.
+    evidence = {"camera": (state.get("camera") or {}).pop("alert_image", None),
+                "recording": None}
+    if any(kind == "recording" for _s, _b, kind in raw):
+        evidence["recording"] = build_amplitude_evidence(cfg, state, problems)
+    messages = [(subj, body, evidence.get(kind)) for subj, body, kind in raw]
     for subject, text in notices:
         log("NOTICE: " + text)
-        messages.append((subject, "%s\n%s" % (stamp, text)))
-    for subject, body in messages:
+        messages.append((subject, "%s\n%s" % (stamp, text), None))
+    for subject, body, shot in messages:
+        if shot and not os.path.exists(shot):
+            shot = None
         if not send:
-            log("[would send] %s | %s" % (subject, body.replace("\n", " | ")))
+            log("[would send] %s%s | %s"
+                % (subject, " +image" if shot else "", body.replace("\n", " | ")))
             continue
-        ok, detail = notify.send(cfg["notify"], subject, body)
+        ok, detail = notify.send(cfg["notify"], subject, body, attachment=shot)
         log(("sent: " if ok else "SEND FAILED: ") + detail)
         if not ok:
             state["last_send_error"] = detail

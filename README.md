@@ -299,6 +299,47 @@ top-level-only copy would silently leave that behind.
 
 The original stays on the local disk; nothing is deleted automatically.
 
+## Evidence attached to alerts
+
+Camera and recording faults go out as **separate alerts**, because each needs
+different evidence and a message can carry one image.
+
+**Camera alerts** carry `BEFORE | AFTER | difference ×4`: real colour frames
+from the preceding and current chunk, plus the amplified difference of the
+static frames the checks actually use. The difference panel settles the only
+question that matters on receiving one — a bump lights up the whole frame
+including the arena wall; an animal moving lights up one patch and leaves the
+wall black.
+
+**Recording alerts** carry a plot of channel amplitude over the last
+`plot.span_minutes` (default 60), as a ratio to each channel's own baseline.
+An alert saying "CSC34 at 33% of baseline" does not say whether it has been
+there for forty minutes or one window, nor whether the other channels moved
+with it. The plot answers both.
+
+Design notes, since they are easy to undo by accident:
+
+* **One axis, as a ratio.** The channels here span 1.3 µV to 3100 µV; raw
+  microvolts on a shared axis would be unreadable, and a second y-scale is
+  never the answer. At a ratio every healthy channel sits at 1.0 and the two
+  alert thresholds are fixed horizontal lines.
+* **Flagged channels get colour; everything else is grey context.** Twelve
+  distinct hues would exceed the eight-slot categorical cap and be
+  unreadable at phone size. The useful comparison is the channel that moved
+  against the ones that did not, and grey-versus-colour shows it immediately.
+  Every channel is still named in the legend with its baseline and current
+  ratio, so identity never rests on colour.
+* **`amplitude_exempt` channels are not plotted.** An episodic stim trace
+  swings 0–2.6× by design and swamps the channels the alert is about.
+
+Images go via Pushover's attachment API and are also attached to the email,
+so they arrive through a Pushover email alias without an API token. Anything
+over 2.5 MB is sent without the picture rather than failing.
+
+Both are rendered with no plotting library: a raw RGB buffer handed to ffmpeg
+for PNG encoding and text. Rendering costs ~0.1 s; the amplitude profile
+behind it ~0.3 s for 12 channels over an hour.
+
 ## Alert behaviour
 
 A new problem alerts immediately. One that persists repeats only every

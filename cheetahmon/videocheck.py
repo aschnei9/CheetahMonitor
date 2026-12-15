@@ -259,6 +259,65 @@ def best_shift(ref, cur, w, h, max_shift, weight=None):
     return best[0], best[1], best[2], (zero if zero is not None else best[2])
 
 
+def masked_sad(ref, cur, weight):
+    """Mean absolute difference at zero offset over the weighted pixels.
+
+    Mean-normalised first, so a uniform brightness change does not read as
+    structural change. No shift search: this answers "did this region change",
+    which is separate from "did the camera move".
+    """
+    rm = sum(ref) / len(ref)
+    cm = sum(cur) / len(cur)
+    total = 0.0
+    n = 0
+    for i, w in enumerate(weight):
+        if not w:
+            continue
+        total += abs((ref[i] - rm) - (cur[i] - cm))
+        n += 1
+    return (total / n) if n else 0.0
+
+
+def render_alert_image(ffmpeg, out_path, w, h, ref, cur, amplify=4, scale_w=1260):
+    """Three panels - reference, now, and amplified difference - as one PNG.
+
+    Attached to camera alerts so they can be judged from a phone. The whole
+    question on receiving one is "has the camera moved, or is that just the
+    animal?", and the difference panel answers it at a glance: a bump lights
+    up the whole frame including the arena wall, while an animal moving
+    lights up one patch and leaves the wall black.
+    """
+    diff = bytearray(w * h)
+    for i in range(w * h):
+        d = abs(ref[i] - cur[i]) * amplify
+        diff[i] = 255 if d > 255 else d
+
+    tmp = []
+    try:
+        base = os.path.splitext(out_path)[0]
+        for name, img in (("_ref", ref), ("_cur", cur), ("_diff", bytes(diff))):
+            p = base + name + ".pgm"
+            write_pgm(p, img, w, h)
+            tmp.append(p)
+        cmd = [ffmpeg, "-v", "error",
+               "-i", tmp[0], "-i", tmp[1], "-i", tmp[2],
+               "-filter_complex",
+               "[0:v][1:v][2:v]hstack=inputs=3,scale=%d:-1" % scale_w,
+               "-y", out_path]
+        p = subprocess.run(cmd, capture_output=True, timeout=120, **_NO_WINDOW)
+        if p.returncode != 0 or not os.path.exists(out_path):
+            return None
+        return out_path
+    except Exception:
+        return None
+    finally:
+        for p in tmp:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def write_pgm(path, img, w, h):
     """Debug dump - viewable, and no image library needed."""
     with open(path, "wb") as fh:
