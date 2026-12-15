@@ -1,0 +1,259 @@
+"""Static-scene analysis of .h264 chunks, to catch camera bumps and occlusion.
+
+Approach, and why:
+
+The animal is often asleep. Over a 5-minute chunk it may not move at all, so
+a median frame does NOT reliably erase it - the sleeping mouse becomes part
+of the "static scene". A naive whole-frame difference would therefore fire
+every time the animal finally moves.
+
+Two signals separate a real camera fault from normal behaviour:
+
+  * a camera BUMP translates the whole image coherently -> estimate a global
+    shift and alarm on its magnitude, not on raw pixel difference;
+  * OCCLUSION (something covering the lens) collapses contrast and changes
+    brightness over a large area of the static background.
+
+Both are measured on the bucket wall / rim region rather than the floor,
+because the animal, the bedding and the nesting material all live on the
+floor and legitimately change, while the wall should never move.
+
+Needs ffmpeg for decoding; everything else is stdlib.
+"""
+import os
+import subprocess
+
+
+def probe_size(ffprobe, path):
+    out = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path],
+        capture_output=True, text=True, timeout=120)
+    try:
+        w, h = out.stdout.strip().split("x")[:2]
+        return int(w), int(h)
+    except (ValueError, IndexError):
+        return None, None
+
+
+def sample_gray(ffmpeg, path, n_frames, total_frames, width, height, timeout=300):
+    """Decode every Nth frame as downscaled 8-bit gray. Returns list of bytes."""
+    step = max(1, total_frames // max(1, n_frames))
+    vf = "select='not(mod(n\\,%d))',scale=%d:%d" % (step, width, height)
+    cmd = [ffmpeg, "-v", "error", "-f", "h264", "-r", "30", "-i", path,
+           "-vf", vf, "-fps_mode", "passthrough",
+           "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError("ffmpeg failed: %s" % p.stderr.decode("utf-8", "replace")[:300])
+    size = width * height
+    raw = p.stdout
+    return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
+
+
+def median_frame(frames):
+    """Per-pixel median across sampled frames -> the static scene."""
+    if not frames:
+        return None
+    n, size = len(frames), len(frames[0])
+    mid = n // 2
+    out = bytearray(size)
+    for i in range(size):
+        col = sorted(f[i] for f in frames)
+        out[i] = col[mid]
+    return bytes(out)
+
+
+def temporal_sd(frames):
+    """Per-pixel SD over the sampled frames.
+
+    Low SD means that pixel held still for the whole chunk: wall, rim, rod.
+    High SD means it legitimately changes: bedding the animal disturbs, the
+    animal itself when awake, nesting material. Only the stable pixels are
+    worth asking "has the camera moved?" about.
+    """
+    if not frames:
+        return None
+    n, size = len(frames), len(frames[0])
+    out = bytearray(size)
+    for i in range(size):
+        total = 0
+        sq = 0
+        for f in frames:
+            v = f[i]
+            total += v
+            sq += v * v
+        mean = total / n
+        sd = max(0.0, sq / n - mean * mean) ** 0.5
+        out[i] = 255 if sd > 255 else int(sd)
+    return bytes(out)
+
+
+def gradient(img, w, h):
+    """Forward-difference edge magnitude; structure, not absolute brightness."""
+    g = bytearray(w * h)
+    for y in range(h - 1):
+        row = y * w
+        for x in range(w - 1):
+            i = row + x
+            d = abs(img[i + 1] - img[i]) + abs(img[i + w] - img[i])
+            g[i] = 255 if d > 255 else d
+    return bytes(g)
+
+
+def build_wall_mask(img, tsd, w, h, cfg):
+    """Pixels worth watching, derived from the reference chunk then frozen.
+
+      1 = smooth wall   - low texture and temporally still. Its brightness
+                          falling off a cliff means the lens got covered.
+      2 = stable edge   - strong structure (bucket rim, rod) that also held
+                          still. These carry the position information a bump
+                          would disturb.
+
+    Brightness deliberately plays no part in choosing the wall: measured on
+    this rig the pale wall and the green bedding land at nearly the same
+    grey level, so texture - not brightness - is what separates them.
+    Temporal stability then drops bedding the animal disturbs.
+    """
+    vcfg = cfg["camera"]["video"]
+    grad = gradient(img, w, h)
+
+    gvals = sorted(grad)
+    smooth_cut = gvals[int(len(gvals) * vcfg["wall_smoothness_percentile"])]
+    edge_cut = gvals[int(len(gvals) * vcfg["edge_percentile"])]
+    svals = sorted(tsd)
+    stable_cut = max(vcfg["min_stable_sd"],
+                     svals[int(len(svals) * vcfg["stability_percentile"])])
+
+    mask = bytearray(w * h)
+    for i in range(w * h):
+        if tsd[i] > stable_cut:
+            continue                  # it moves on its own; not evidence
+        if grad[i] <= smooth_cut:
+            mask[i] = 1
+        elif grad[i] >= edge_cut:
+            mask[i] = 2
+
+    # A sleeping animal is smooth and, while it sleeps, perfectly stable, so
+    # it passes both tests above and lands in the wall class - and then every
+    # later chunk where it has moved looks like a change. It is however much
+    # darker than the wall, so drop candidates far below the wall's own
+    # typical brightness. (Brightness is useless for *finding* the wall here,
+    # but fine for rejecting something this far outside its range.)
+    cand = [img[i] for i in range(w * h) if mask[i] == 1]
+    if cand:
+        cand.sort()
+        wall_level = cand[len(cand) // 2]
+        floor = wall_level * vcfg["wall_brightness_floor_ratio"]
+        ceil = wall_level * vcfg["wall_brightness_ceil_ratio"]
+        dark_edges = []
+        for i in range(w * h):
+            if mask[i] == 1 and not (floor <= img[i] <= ceil):
+                mask[i] = 0
+            # Dark edges usually belong to things that move on their own - the
+            # animal's outline, the black tether - and would masquerade as
+            # scene change the moment they shift.
+            elif mask[i] == 2 and img[i] < floor:
+                dark_edges.append(i)
+
+        # ...but only drop them while plenty of bright structure remains to
+        # track. On a rig whose landmarks happen to be dark, discarding them
+        # would leave too few reference points and blind the shift estimate,
+        # so in that case keep them and accept the extra noise.
+        kept = sum(1 for m in mask if m == 2) - len(dark_edges)
+        if kept >= vcfg["min_edge_pixels"]:
+            for i in dark_edges:
+                mask[i] = 0
+
+    # Erode the wall class only. Scattered single pixels out in the bedding
+    # pass the smooth-and-stable test by luck, and bedding shifts when the
+    # animal digs - keeping only pixels inside a solid neighbourhood leaves
+    # the actual wall and drops the speckle. Edges stay untouched: they are
+    # one pixel wide by nature and erosion would erase them.
+    need = vcfg["wall_erode_neighbours"]
+    eroded = bytearray(mask)
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            i = y * w + x
+            if mask[i] != 1:
+                continue
+            k = 0
+            for dy in (-w, 0, w):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    if mask[i + dy + dx] == 1:
+                        k += 1
+            if k < need:
+                eroded[i] = 0
+    # Border pixels have no full neighbourhood; drop them from the wall class.
+    for x in range(w):
+        if eroded[x] == 1:
+            eroded[x] = 0
+        if eroded[(h - 1) * w + x] == 1:
+            eroded[(h - 1) * w + x] = 0
+    for y in range(h):
+        if eroded[y * w] == 1:
+            eroded[y * w] = 0
+        if eroded[y * w + w - 1] == 1:
+            eroded[y * w + w - 1] = 0
+    return bytes(eroded)
+
+
+def masked_stats(img, mask, want):
+    n = 0
+    total = 0
+    sq = 0
+    for i, m in enumerate(mask):
+        if m == want:
+            v = img[i]
+            n += 1
+            total += v
+            sq += v * v
+    if n == 0:
+        return 0, 0.0, 0.0
+    mean = total / n
+    var = max(0.0, sq / n - mean * mean)
+    return n, mean, var ** 0.5
+
+
+def best_shift(ref, cur, w, h, max_shift, weight=None):
+    """Global translation between two static frames, by minimising mean
+    absolute difference over a coarse search. Mean-normalised first so a
+    lighting change cannot masquerade as motion.
+
+    Returns (dx, dy, score_at_best, score_at_zero).
+    """
+    rm = sum(ref) / len(ref)
+    cm = sum(cur) / len(cur)
+    best = None
+    zero = None
+    for dy in range(-max_shift, max_shift + 1):
+        for dx in range(-max_shift, max_shift + 1):
+            total = 0.0
+            n = 0
+            for y in range(max_shift, h - max_shift, 2):      # stride 2: 4x cheaper
+                ry = y * w
+                cy = (y + dy) * w
+                for x in range(max_shift, w - max_shift, 2):
+                    if weight is not None and not weight[ry + x]:
+                        continue
+                    total += abs((ref[ry + x] - rm) - (cur[cy + x + dx] - cm))
+                    n += 1
+            if n == 0:
+                continue
+            score = total / n
+            if dx == 0 and dy == 0:
+                zero = score
+            if best is None or score < best[2]:
+                best = (dx, dy, score)
+    if best is None:
+        return 0, 0, 0.0, 0.0
+    return best[0], best[1], best[2], (zero if zero is not None else best[2])
+
+
+def write_pgm(path, img, w, h):
+    """Debug dump - viewable, and no image library needed."""
+    with open(path, "wb") as fh:
+        fh.write(b"P5\n%d %d\n255\n" % (w, h))
+        fh.write(bytes(img))

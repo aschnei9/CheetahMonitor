@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cheetah-monitor"
+version = "1.0.0"
+description = "Watchdog for Neuralynx Cheetah recordings and a behaviour camera: alerts when a recording stalls, a channel disconnects, or the camera is bumped or covered."
+readme = "README.md"
+requires-python = ">=3.8"
+keywords = ["neuralynx", "cheetah", "electrophysiology", "neuroscience", "monitoring", "watchdog"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+
+# No runtime dependencies on purpose. This runs on acquisition machines where
+# adding packages is a nuisance and a risk, so everything is standard library.
+# ffmpeg is needed only for the camera image checks and is found at runtime.
+dependencies = []
+
+[project.scripts]
+cheetah-monitor = "cheetahmon.cli:main"
+
+[tool.setuptools]
+packages = ["cheetahmon"]

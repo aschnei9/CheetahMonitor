@@ -1,0 +1,29 @@
+# Local rig configuration and credentials - never commit these.
+config.json
+secrets.json
+
+# Runtime state: baselines, camera reference frames, alert history, logs.
+state.json
+state.json.tmp
+monitor.log
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Scratch output from the analysis helpers
+*.pgm
+*.pkl

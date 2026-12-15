@@ -1,0 +1,854 @@
+"""Core checks for the Cheetah recording watchdog.
+
+Holds the ephys and camera logic. The command line lives in cli.py.
+"""
+import base64
+import datetime as dt
+import json
+import os
+import time
+
+from . import camera, ncs, notify, paths, signalstats, videocheck
+
+# Set by configure() before any check runs; the runtime files sit beside
+# whichever config.json was chosen, so one checkout can serve several rigs.
+STATE_PATH = None
+SECRETS_PATH = None
+LOG_PATH = None
+
+
+def configure(runtime_dir):
+    """Point state, secrets and log at this rig's runtime directory."""
+    global STATE_PATH, SECRETS_PATH, LOG_PATH
+    rp = paths.runtime_paths(runtime_dir)
+    STATE_PATH, SECRETS_PATH, LOG_PATH = rp["state"], rp["secrets"], rp["log"]
+
+RECORD_PERIOD_US = 16000          # 512 samples @ 32 kHz
+
+
+# ---------------------------------------------------------------- utilities
+
+def log(msg):
+    line = "%s  %s" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+    os.replace(tmp, path)
+
+
+def ts_to_local(ts_us):
+    """Cheetah stamps epoch-microseconds already in local wall time."""
+    return dt.datetime(1970, 1, 1) + dt.timedelta(microseconds=ts_us)
+
+
+# ------------------------------------------------------------ session logic
+
+def find_session(root, explicit=None):
+    if explicit and explicit not in ("auto", "auto-newest"):
+        path = explicit if os.path.isabs(explicit) else os.path.join(root, explicit)
+        return path if os.path.isdir(path) else None
+    best, best_m = None, -1
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return None
+    for name in entries:
+        path = os.path.join(root, name)
+        if not os.path.isdir(path):
+            continue
+        try:
+            if not any(f.lower().endswith(".ncs") for f in os.listdir(path)):
+                continue
+            m = os.path.getmtime(path)
+        except OSError:
+            continue
+        if m > best_m:
+            best, best_m = path, m
+    return best
+
+
+def active_channels(session, wanted, exclude=()):
+    """CSC files holding real data (bigger than a bare header)."""
+    exclude = set(exclude or ())
+    found = {}
+    try:
+        names = os.listdir(session)
+    except OSError:
+        return found
+    for name in names:
+        if not name.lower().endswith(".ncs"):
+            continue
+        path = os.path.join(session, name)
+        try:
+            if os.path.getsize(path) <= ncs.HEADER_BYTES:
+                continue
+        except OSError:
+            continue
+        stem = os.path.splitext(name)[0]
+        if stem in exclude:
+            continue
+        if wanted in ("auto", None) or stem in wanted:
+            found[stem] = path
+    return found
+
+
+def session_is_closed(session_path):
+    """True when Cheetah closed this session's files properly.
+
+    Cheetah stamps -TimeClosed with a real time on a clean stop and leaves a
+    "File was not closed properly" sentinel while the file is open or after a
+    crash. That single field is what separates "you ended the recording" from
+    "the recording died", so it decides whether silence is expected.
+    """
+    if not session_path:
+        return False
+    try:
+        names = sorted(n for n in os.listdir(session_path)
+                       if n.lower().endswith(".ncs"))
+    except OSError:
+        return False
+    fallback = None
+    for n in names:
+        p = os.path.join(session_path, n)
+        try:
+            if os.path.getsize(p) > ncs.HEADER_BYTES:
+                return ncs.is_closed_cleanly(p)
+        except OSError:
+            continue
+        if fallback is None:
+            fallback = p
+    # A session can end with every channel still header-only - recording
+    # started and stopped before data accumulated. Its header still carries
+    # -TimeClosed, so judge on that rather than reporting "not closed".
+    return ncs.is_closed_cleanly(fallback) if fallback else False
+
+
+def describe_ending(session_path, sname):
+    """One line summarising a finished recording, for the end-of-session notice."""
+    when, longest, nchan = "?", 0, 0
+    try:
+        names = [n for n in os.listdir(session_path) if n.lower().endswith(".ncs")]
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join(session_path, n)
+        try:
+            size = os.path.getsize(p)
+        except OSError:
+            continue
+        if size > ncs.HEADER_BYTES:
+            nchan += 1
+            longest = max(longest, ncs.record_count(size))
+        if when == "?":
+            tc = ncs.read_header(p).get("TimeClosed", "")
+            if tc and "not closed" not in tc.lower():
+                when = tc
+    mins = longest * RECORD_PERIOD_US / 1e6 / 60.0
+    return ("recording %s ended normally at %s after %.0f min on %d channels"
+            % (sname, when, mins, nchan))
+
+
+def measure(path, n_records, line_freq):
+    """Stats for the most recent n_records of a channel."""
+    hdr = ncs.read_header(path)
+    fs = ncs.sample_rate(hdr)
+    abv = ncs.adbitvolts(hdr)
+    ts, samples = ncs.read_tail(path, n_records)
+    if samples is None:
+        return None
+    st = signalstats.describe(samples, fs, abv, line_freq)
+    if st is None:
+        return None
+    st["timing"] = signalstats.timing_report(ts, RECORD_PERIOD_US)
+    st["last_ts_us"] = ts[-1] if ts else None
+    return st
+
+
+def find_onset(path, cfg, fs, abv, total):
+    """Locate where a channel actually starts carrying signal.
+
+    Not every source is live when Cheetah opens the files - cameras and other
+    downstream kit can come up seconds or minutes later, leaving a flat noise
+    floor at the head of the file. Baselining that floor would be worthless,
+    so scan forward for a sustained step up in amplitude and treat that as
+    record zero for this channel.
+
+    Returns (onset_record, profile_sds). onset 0 means it was live from the
+    start (or never starts, which the caller detects via the flat profile).
+    """
+    recs_per_s = 1e6 / RECORD_PERIOD_US
+    search = int(cfg["onset_search_minutes"] * 60 * recs_per_s)
+    probe = max(1, int(0.5 * recs_per_s))            # 0.5 s probe windows
+    step = max(probe, int(5 * recs_per_s))           # every 5 s
+    limit = min(total, search)
+
+    profile = []
+    pos = 0
+    while pos + probe <= limit:
+        _ts, s = ncs.read_window(path, pos, probe)
+        st = signalstats.describe(s, fs, abv, cfg["line_freq"])
+        profile.append((pos, st["sd_uv"] if st else 0.0))
+        pos += step
+    if len(profile) < 4:
+        return 0, [p[1] for p in profile]
+
+    sds = [p[1] for p in profile]
+    lo = min(sds)
+    top = sorted(sds)[int(len(sds) * 0.75):]         # robust plateau level
+    hi = sum(top) / len(top)
+
+    if lo <= 0:
+        lo = 1e-9
+    if hi / lo < cfg["onset_ratio"]:
+        return 0, sds                                # no step: live throughout
+
+    # Only a rise *out of a flat noise floor* counts as a channel coming
+    # online. A channel that was already carrying real signal and then jumps
+    # (saturation, a stim artefact) is a fault, not a late start - without
+    # this guard the jump would be adopted as the baseline and the fault
+    # would be silently normalised away.
+    lsb = abv * 1e6
+    if (lo / lsb) >= cfg["thresholds"]["idle_sd_adu"]:
+        return 0, sds
+
+    thresh = (lo * hi) ** 0.5                        # geometric midpoint
+    for i in range(len(profile) - 3):
+        if all(sds[i + k] > thresh for k in range(4)):   # sustained, not a blip
+            return profile[i][0], sds
+    return 0, sds
+
+
+def build_baseline(path, cfg):
+    """Reference stats for a channel, taken from its first `baseline_minutes`
+    of real signal - measured from channel onset, not from file start."""
+    hdr = ncs.read_header(path)
+    fs = ncs.sample_rate(hdr)
+    abv = ncs.adbitvolts(hdr)
+    recs_per_s = 1e6 / RECORD_PERIOD_US
+
+    settle = int(cfg["settle_seconds"] * recs_per_s)
+    span = int(cfg["baseline_minutes"] * 60 * recs_per_s)
+    chunk = max(1, int(cfg["window_seconds"] * recs_per_s))
+    n_chunks = max(1, int(cfg["baseline_chunks"]))
+
+    total = ncs.record_count(os.path.getsize(path)) - 1
+    onset, profile = find_onset(path, cfg, fs, abv, total)
+    settle = onset + settle
+    if total < settle + span:
+        return None
+
+    step = max(chunk, (span - chunk) // max(1, n_chunks - 1)) if n_chunks > 1 else chunk
+    sds, means, lines, rails = [], [], [], []
+    for i in range(n_chunks):
+        start = settle + i * step
+        if start + chunk > settle + span:
+            break
+        _ts, samples = ncs.read_window(path, start, chunk)
+        st = signalstats.describe(samples, fs, abv, cfg["line_freq"])
+        if st:
+            sds.append(st["sd_uv"])
+            means.append(st["mean_uv"])
+            lines.append(st["line_ratio"])
+            rails.append(st["rail_frac"])
+    if not sds:
+        return None
+
+    def avg(xs):
+        return sum(xs) / len(xs)
+
+    def median(xs):
+        s = sorted(xs)
+        mid = len(s) // 2
+        return s[mid] if len(s) % 2 else (s[mid - 1] + s[mid]) / 2.0
+
+    lsb = abv * 1e6
+    med = median(sds)
+    return {
+        "sd_uv": med,               # median: one artefact chunk cannot drag the baseline
+        "sd_mean": avg(sds),
+        "sd_min": min(sds),
+        "sd_max": max(sds),
+        "mean_uv": avg(means),
+        "line_ratio": median(lines),
+        "rail_frac": avg(rails),
+        "lsb_uv": lsb,
+        "chunks": len(sds),
+        "onset_record": onset,
+        "onset_seconds": onset * RECORD_PERIOD_US / 1e6,
+        # An "idle" channel never carried real signal during the search window.
+        # It is still watched for change, but a later rise is read as a late
+        # start rather than a fault.
+        "idle": (med / lsb) < cfg["thresholds"]["idle_sd_adu"] and onset == 0,
+    }
+
+
+def alert_band(baseline, th):
+    """Amplitude band this channel must stay inside.
+
+    Two sources of tolerance, whichever is looser:
+      * a fixed ratio around the baseline median, and
+      * the spread actually observed during the baseline window, widened by
+        variability_margin.
+    A channel that was steady for 5 min gets a tight band; a channel that was
+    already swinging wildly (e.g. an episodic stim/EMG trace) widens its own
+    band until it stops crying wolf, instead of paging every cycle.
+    """
+    med = baseline["sd_uv"]
+    lo = min(th["sd_low_ratio"] * med, baseline["sd_min"] / th["variability_margin"])
+    hi = max(th["sd_high_ratio"] * med, baseline["sd_max"] * th["variability_margin"])
+    return lo, hi
+
+
+# --------------------------------------------------------------- the check
+
+def evaluate(cfg, state, quiet=False):
+    """One pass.
+
+    Returns (problems, lines, notices). Problems are faults and repeat until
+    cleared; notices are one-shot confirmations like a recording ending
+    normally, which must never nag.
+    """
+    problems = {}
+    lines = []
+    notices = []
+    th = cfg["thresholds"]
+
+    session = find_session(cfg["data_root"], cfg.get("session"))
+    if not session:
+        return {"nosession": "no recording session found in %s" % cfg["data_root"]}, lines, notices
+    sname = os.path.basename(session)
+    lines.append("session %s" % sname)
+
+    # A session Cheetah closed properly is finished, not failing. Checking a
+    # finished file's tail against its baseline produces nothing but noise -
+    # the last window is simply the end of the recording - so report the
+    # ending once and stop. Silence here is what keeps the real alerts
+    # credible.
+    closed = session_is_closed(session)
+    sess_state = state.setdefault("sessions", {}).setdefault(sname, {})
+    if closed:
+        lines.append("session closed cleanly by Cheetah")
+        if cfg.get("notify_on_session_end", True) and not sess_state.get("end_announced"):
+            notices.append(describe_ending(session, sname))
+            sess_state["end_announced"] = True
+        sess_state["closed"] = True
+        return problems, lines, notices
+
+    chans = active_channels(session, cfg.get("channels", "auto"),
+                            cfg.get("exclude_channels", []))
+    if not chans:
+        return {"nochannels": "session %s has no channels with data" % sname}, lines, notices
+
+    recs_per_s = 1e6 / RECORD_PERIOD_US
+    n_win = max(1, int(cfg["window_seconds"] * recs_per_s))
+
+    # --- is it still being written? --------------------------------------
+    sizes = {c: os.path.getsize(p) for c, p in chans.items()}
+    total_bytes = sum(sizes.values())
+
+    # Channels are written in lockstep (verified: identical byte counts across
+    # all 12 live channels). A single channel falling behind means that board
+    # or stream died while the rest kept going - invisible to a total-bytes
+    # check, so compare each channel against the furthest-ahead one.
+    counts = {c: ncs.record_count(s) for c, s in sizes.items()}
+    lead = max(counts.values()) if counts else 0
+    for c, n in sorted(counts.items()):
+        behind = lead - n
+        if behind > th["max_channel_lag_records"]:
+            problems["desync:" + c] = "%s stopped writing: %.0fs behind the other channels" % (
+                c, behind * RECORD_PERIOD_US / 1e6)
+
+    # Measure write lag from the furthest-ahead channel, not an arbitrary one.
+    ref_chan = max(counts, key=counts.get) if counts else sorted(chans)[0]
+    ref_stats = measure(chans[ref_chan], n_win, cfg["line_freq"])
+
+    lag_s = None
+    if ref_stats and ref_stats.get("last_ts_us"):
+        lag_s = (dt.datetime.now() - ts_to_local(ref_stats["last_ts_us"])).total_seconds()
+        lines.append("write lag %.0fs" % lag_s)
+
+    # A cleanly closed session already returned above, so from here on the
+    # recording is live and silence is a fault.
+    prev_bytes = sess_state.get("last_total_bytes")
+    prev_time = sess_state.get("last_check_epoch")
+
+    if lag_s is not None and lag_s > th["max_write_lag_s"]:
+        problems["stalled"] = "file stalled: no new data for %.0fs" % lag_s
+    elif prev_bytes is not None and prev_time:
+        elapsed = time.time() - prev_time
+        grew = total_bytes - prev_bytes
+        expected = len(chans) * (ncs.RECORD_BYTES * recs_per_s) * elapsed
+        if elapsed > 30 and expected > 0:
+            frac = grew / expected
+            lines.append("growth %.0f MB in %.0fs (%.0f%% of expected)"
+                         % (grew / 1e6, elapsed, frac * 100))
+            if frac < th["min_growth_fraction"]:
+                problems["growth"] = (
+                    "file growing too slowly: %.0f%% of expected (%.0f MB/%.0fmin)"
+                    % (frac * 100, grew / 1e6, elapsed / 60))
+
+    # --- baseline ---------------------------------------------------------
+    # Captured per channel, not all at once: a source that comes up late only
+    # has enough post-onset signal to baseline on a later pass.
+    baselines = dict(sess_state.get("baselines") or {})
+    newly = []
+    for c, p in sorted(chans.items()):
+        if c in baselines:
+            continue
+        b = build_baseline(p, cfg)
+        if b:
+            baselines[c] = b
+            newly.append("%s%s" % (c, (" (onset +%.0fs)" % b["onset_seconds"])
+                                   if b["onset_record"] else ""))
+    if newly:
+        lines.append("baseline captured from first %g min of signal: %s"
+                     % (cfg["baseline_minutes"], ", ".join(newly)))
+    pending = [c for c in chans if c not in baselines]
+    if pending:
+        lines.append("baseline pending: %s" % ", ".join(sorted(pending)))
+
+    # --- per-channel comparison -------------------------------------------
+    exempt = set(cfg.get("amplitude_exempt", []))
+    for c in sorted(chans):
+        st = ref_stats if c == ref_chan else measure(chans[c], n_win, cfg["line_freq"])
+        if st is None:
+            continue
+        b = baselines.get(c)
+        desc = "%s sd %.1fuV" % (c, st["sd_uv"])
+        if c in exempt:
+            # Still covered by the write-stall and desync checks above; only
+            # its amplitude is unjudgeable (episodic stim/EMG-type trace).
+            if not quiet:
+                lines.append("  %s (amplitude check exempt)" % desc)
+            continue
+        if b:
+            ratio = st["sd_uv"] / b["sd_uv"] if b["sd_uv"] > 1e-9 else 0.0
+            desc += " (%.0f%% of base %.1f)" % (ratio * 100, b["sd_uv"])
+
+            # Dead-channel floor in AD units, not microvolts: this rig mixes
+            # 1000 uV and 50000 uV input ranges, so a fixed uV threshold would
+            # mean totally different things on different channels.
+            lsb = b.get("lsb_uv") or 1e-9
+            sd_adu = st["sd_uv"] / lsb
+            base_adu = b["sd_uv"] / lsb
+            lo, hi = alert_band(b, th)
+
+            # A channel that was idle through the onset search and has now
+            # come alive started late rather than failed. Adopt the new signal
+            # as its baseline instead of paging about a rise.
+            if b.get("idle") and sd_adu >= th["idle_sd_adu"] * cfg["onset_ratio"]:
+                baselines.pop(c, None)
+                lines.append("  %s came online late (%.1fuV) - re-baselining"
+                             % (c, st["sd_uv"]))
+                continue
+
+            if sd_adu < th["dead_sd_adu"] and base_adu >= th["dead_sd_adu"] * 3:
+                problems["dead:" + c] = "%s DEAD %.2fuV (base %.1f)" % (
+                    c, st["sd_uv"], b["sd_uv"])
+            elif st["sd_uv"] < lo:
+                problems["drop:" + c] = "%s dropped to %.0f%% (%.1f vs %.1fuV)" % (
+                    c, ratio * 100, st["sd_uv"], b["sd_uv"])
+            elif st["sd_uv"] > hi:
+                problems["rise:" + c] = "%s rose to %.0f%% (%.1f vs %.1fuV)" % (
+                    c, ratio * 100, st["sd_uv"], b["sd_uv"])
+
+            if st["rail_frac"] > th["rail_frac_max"] > b["rail_frac"]:
+                problems["rail:" + c] = "%s saturating %.1f%% of samples" % (
+                    c, st["rail_frac"] * 100)
+
+            if (st["line_ratio"] > th["line_ratio_min"]
+                    and st["line_ratio"] - b["line_ratio"] > th["line_ratio_rise"]):
+                problems["line:" + c] = "%s %gHz noise up (%.2f vs %.2f)" % (
+                    c, cfg["line_freq"], st["line_ratio"], b["line_ratio"])
+        if not quiet:
+            lines.append("  " + desc)
+
+    if ref_stats and ref_stats.get("timing"):
+        t = ref_stats["timing"]
+        if t["big_gaps"] > th["max_big_gaps"]:
+            problems["timing"] = "%d timestamp gaps on %s" % (t["big_gaps"], ref_chan)
+
+    # --- persist ----------------------------------------------------------
+    # Merge rather than replace: flags such as end_announced must survive.
+    entry = state.setdefault("sessions", {}).setdefault(sname, {})
+    entry.update({
+        "last_total_bytes": total_bytes,
+        "last_check_epoch": time.time(),
+        "baselines": baselines,
+        "closed": False,     # a closed session returns before reaching here
+    })
+    return problems, lines, notices
+
+
+# ----------------------------------------------------------- camera checks
+
+def _b64(data):
+    return base64.b64encode(bytes(data)).decode("ascii")
+
+
+def _unb64(text):
+    return base64.b64decode(text.encode("ascii"))
+
+
+def analyse_chunk(path, cfg, n_expected):
+    """Decode a chunk and return (static_frame, temporal_sd, w, h)."""
+    vcfg = cfg["camera"]["video"]
+    w, h = vcfg["width"], vcfg["height"]
+    frames = videocheck.sample_gray(
+        cfg["camera"]["ffmpeg"], path, vcfg["sample_frames"],
+        n_expected or vcfg["assumed_frames"], w, h, vcfg["decode_timeout_s"])
+    if len(frames) < vcfg["min_sampled_frames"]:
+        return None, None, w, h
+    return videocheck.median_frame(frames), videocheck.temporal_sd(frames), w, h
+
+
+def check_camera(cfg, state, quiet=False):
+    """Timestamp QC plus static-scene comparison on the newest finished chunk."""
+    problems = {}
+    lines = []
+    ccfg = cfg.get("camera") or {}
+    if not ccfg.get("enabled"):
+        return problems, lines
+
+    th = ccfg["thresholds"]
+    cstate = state.setdefault("camera", {})
+    root = ccfg["root"]
+
+    # The reference scene belongs to one recording session. When a new session
+    # starts the old reference has to go: comparing today's video against
+    # yesterday's scene would either cry wolf over a rearranged cage or, worse,
+    # quietly accept a camera that was knocked between sessions.
+    sess_path = find_session(cfg["data_root"], cfg.get("session"))
+    sess_name = os.path.basename(sess_path) if sess_path else None
+    recording_active = not session_is_closed(sess_path)
+
+    # The video share holds one folder per animal, so the directory changes
+    # with the subject. Pick whichever folder is actually being written to,
+    # preferring one active since this recording started.
+    sess_epoch = None
+    if sess_name:
+        started = camera.parse_stamp(sess_name)
+        if started:
+            sess_epoch = started.timestamp()
+    root, note = camera.resolve_dir(root, ccfg.get("subdir", "auto"), sess_epoch)
+    if note:
+        lines.append("camera: " + note)
+    lines.append("camera: watching %s" % os.path.basename(root.rstrip("\\/")))
+
+    # A reference belongs to one session AND one animal folder; either
+    # changing means the old scene is no longer the right comparison.
+    ref = cstate.get("reference") or {}
+    if ref and (ref.get("session") != sess_name or ref.get("camdir") != root):
+        for key in ("reference", "previous", "last_checked_stem", "last_sync_metrics"):
+            cstate.pop(key, None)
+        why = ("new session %s" % (sess_name or "?")
+               if ref.get("session") != sess_name
+               else "camera folder changed to %s" % os.path.basename(root))
+        lines.append("camera: %s - rebuilding reference scene" % why)
+
+    chunks = camera.find_chunks(root)
+    if not chunks:
+        problems["cam_nochunks"] = "no camera files found in %s" % root
+        return problems, lines
+    lines.append("camera: %d chunks" % len(chunks))
+
+    # --- is the camera still producing? ----------------------------------
+    # Only expected to be producing while a recording is actually running.
+    # When Cheetah has closed the session properly the camera stops too, and
+    # paging about that would mean an alert at the end of every normal
+    # session - which trains people to ignore the alerts that matter.
+    expect_live = recording_active or not ccfg.get("require_active_session", True)
+    newest = chunks[-1]
+    prev_newest = cstate.get("newest_stem")
+    now = time.time()
+    if newest.get("mtime"):
+        age_min = (now - newest["mtime"]) / 60.0
+        lines.append("camera: newest chunk %s written %.1f min ago%s"
+                     % (newest["stem"][-19:], age_min,
+                        "" if expect_live else " (recording stopped; not expected)"))
+        if expect_live and age_min > th["max_chunk_age_min"]:
+            problems["cam_stalled"] = ("no new camera file for %.0f min (newest %s)"
+                                       % (age_min, newest["stem"][-19:]))
+    # Relative check too: this PC's clock drifts, so also notice that the
+    # newest chunk simply stopped advancing between our own checks.
+    if prev_newest == newest["stem"]:
+        since = (now - cstate.get("newest_seen_epoch", now)) / 60.0
+        if expect_live and since > th["max_no_new_chunk_min"]:
+            problems["cam_norotate"] = ("camera chunk %s has not rotated in %.0f min"
+                                        % (newest["stem"][-19:], since))
+    else:
+        cstate["newest_stem"] = newest["stem"]
+        cstate["newest_seen_epoch"] = now
+
+    # Every finished chunk must have both halves of the pair.
+    for c in chunks[:-1]:
+        if not c["video"]:
+            problems["cam_novideo:" + c["stem"]] = "%s has no .h264" % c["stem"][-19:]
+        if not c["sync"]:
+            problems["cam_nosync:" + c["stem"]] = "%s has no sync_timestamp.csv" % c["stem"][-19:]
+
+    # --- the newest finished chunk ---------------------------------------
+    finished = [c for c in chunks[:-1] if c["sync"] and c["video"]]
+    if not finished:
+        lines.append("camera: no finished chunk to inspect yet")
+        return problems, lines
+
+    # The reference must come from the START of this session, not from
+    # whatever chunk happened to be current when the watchdog first ran -
+    # otherwise a camera already knocked askew becomes the thing we call
+    # normal. Anchor it to the Cheetah session so both halves of the rig
+    # describe the same stretch of time.
+    ref_choice = ccfg.get("reference_chunk", "session_start")
+    ref_target = None
+    if ref_choice == "session_start":
+        sess = find_session(cfg["data_root"], cfg.get("session"))
+        sess_start = camera.parse_stamp(os.path.basename(sess)) if sess else None
+        if sess_start:
+            later = [c for c in finished if c["started"] and c["started"] >= sess_start]
+            ref_target = later[0] if later else None
+        if ref_target is None:
+            ref_target = finished[0]
+    elif ref_choice in ("current", "first"):
+        ref_target = finished[0] if ref_choice == "first" else finished[-1]
+    else:
+        match = [c for c in finished if c["stem"].endswith(ref_choice)]
+        ref_target = match[0] if match else finished[0]
+
+    target = finished[-1]
+    stem = target["stem"]
+    if cstate.get("last_checked_stem") == stem:
+        lines.append("camera: %s already checked" % stem[-19:])
+        return problems, lines
+
+    # --- sync timestamp QC ------------------------------------------------
+    metrics, probs = camera.qc_sync(target["sync"], cfg)
+    for i, p in enumerate(probs):
+        problems["cam_sync%d:%s" % (i, stem)] = p
+    lines.append("camera: %s %d frames %.2f fps dropped=%d drift=%.0fms"
+                 % (stem[-19:], metrics.get("n", 0), metrics.get("fps", 0),
+                    metrics.get("dropped", 0), metrics.get("drift_ms", 0)))
+
+    prev_metrics = cstate.get("last_sync_metrics")
+    for i, p in enumerate(camera.qc_continuity(prev_metrics, metrics, stem[-19:], cfg)):
+        problems["cam_cont%d:%s" % (i, stem)] = p
+
+    size = os.path.getsize(target["video"])
+    if size < th["min_video_bytes"]:
+        problems["cam_small:" + stem] = "%s video only %.1f MB" % (stem[-19:], size / 1e6)
+
+    # --- static scene comparison -----------------------------------------
+    if ccfg["video"].get("enabled", True):
+        try:
+            static, tsd, w, h = analyse_chunk(target["video"], cfg, metrics.get("n"))
+        except Exception as exc:
+            problems["cam_decode:" + stem] = "%s decode failed: %s" % (
+                stem[-19:], type(exc).__name__)
+            static = None
+        if static is not None:
+            ref = cstate.get("reference")
+            if not ref:
+                # Build the reference from the session-start chunk, decoding it
+                # separately when it is not the chunk we just looked at.
+                if ref_target["stem"] == stem:
+                    rstat, rtsd = static, tsd
+                else:
+                    try:
+                        rstat, rtsd, w, h = analyse_chunk(ref_target["video"], cfg, None)
+                    except Exception as exc:
+                        rstat = None
+                        problems["cam_refdecode"] = "reference chunk decode failed: %s" % (
+                            type(exc).__name__)
+                if rstat is None:
+                    rstat, rtsd = static, tsd
+                    lines.append("camera: falling back to current chunk for reference")
+                stem_for_ref = ref_target["stem"] if rstat is not static else stem
+                mask = videocheck.build_wall_mask(rstat, rtsd, w, h, cfg)
+                nwall, wmean, wsd = videocheck.masked_stats(rstat, mask, 1)
+                nedge = sum(1 for m in mask if m == 2)
+                if nwall < cfg["camera"]["video"]["min_wall_pixels"]:
+                    problems["cam_mask:" + stem] = (
+                        "reference mask found only %d wall pixels" % nwall)
+                else:
+                    cstate["reference"] = {
+                        "stem": stem_for_ref, "session": sess_name,
+                        "camdir": root, "w": w, "h": h,
+                        "static": _b64(rstat), "mask": _b64(mask),
+                        "wall_mean": wmean, "wall_sd": wsd,
+                        "n_wall": nwall, "n_edge": nedge,
+                    }
+                    lines.append("camera: reference scene set from %s "
+                                 "(%d wall px, %d edge px)"
+                                 % (stem_for_ref[-19:], nwall, nedge))
+                    ref = cstate["reference"]
+            # Compare whenever a reference exists and this is not that very
+            # chunk - including on the pass that just created it, so a camera
+            # already bumped earlier in the session is caught immediately.
+            if ref and ref.get("stem") != stem:
+                rstatic = _unb64(ref["static"])
+                mask = _unb64(ref["mask"])
+                edge_w = bytes(1 if m == 2 else 0 for m in mask)
+                dx, dy, sad_best, sad_zero = videocheck.best_shift(
+                    rstatic, static, w, h, cfg["camera"]["video"]["max_shift_px"],
+                    weight=edge_w)
+                _, wmean, wsd = videocheck.masked_stats(static, mask, 1)
+                bright = wmean / ref["wall_mean"] if ref["wall_mean"] else 0.0
+                contrast = wsd / ref["wall_sd"] if ref["wall_sd"] else 0.0
+                shift = max(abs(dx), abs(dy))
+
+                # The raw difference against session start grows slowly all
+                # session as bedding and nest get rearranged - measured 5.7
+                # after one hour versus 0.8-1.9 between neighbours. Judging
+                # "has the scene changed" against the reference would
+                # therefore drift into a false alarm on a long recording.
+                # So: position is judged against the session reference (a bump
+                # must never be forgiven, however gradual), while sudden change
+                # is judged against the PREVIOUS chunk, where slow drift
+                # cancels out and only an abrupt event stands out.
+                prev = cstate.get("previous")
+                sad_prev = None
+                if prev and prev.get("stem") != stem:
+                    pstatic = _unb64(prev["static"])
+                    _, _, pbest, sad_prev = videocheck.best_shift(
+                        pstatic, static, w, h,
+                        cfg["camera"]["video"]["max_shift_px"], weight=edge_w)
+
+                lines.append("camera: %s vs ref %s  shift=(%+d,%+d) sad_ref=%.1f "
+                             "(best %.1f) sad_prev=%s bright=x%.3f contrast=x%.3f"
+                             % (stem[-19:], ref["stem"][-19:], dx, dy, sad_zero, sad_best,
+                                ("%.1f" % sad_prev) if sad_prev is not None else "-",
+                                bright, contrast))
+
+                # A bump moves the whole scene coherently: the difference at
+                # zero offset is large AND a non-zero offset explains it away.
+                # The animal moving changes one region and no shift explains
+                # it, so sad_best stays close to sad_zero.
+                #
+                # The estimate also wanders by a pixel or three late in a long
+                # session, once enough of the masked bedding has been rearranged
+                # (measured (0,-1) at 90 min, (-3,+3) at 135 min on a camera
+                # that had not moved). So require the SAME displacement twice
+                # running: a real bump holds its new position indefinitely,
+                # while alignment noise lands somewhere different each time.
+                # Cost is one cycle of delay; benefit is not crying wolf.
+                last = cstate.get("last_shift")
+                cstate["last_shift"] = [dx, dy]
+                repeated = (last is not None
+                            and max(abs(last[0]), abs(last[1])) >= th["bump_shift_px"]
+                            and abs(last[0] - dx) <= th["bump_repeat_tolerance_px"]
+                            and abs(last[1] - dy) <= th["bump_repeat_tolerance_px"])
+                looks_like_bump = (shift >= th["bump_shift_px"]
+                                   and (sad_zero - sad_best) > th["bump_margin"])
+                if looks_like_bump and repeated:
+                    problems["cam_bump"] = ("camera moved: scene shifted (%+d,%+d) px "
+                                            "vs start of session" % (dx, dy))
+                elif looks_like_bump:
+                    lines.append("camera: shift (%+d,%+d) seen once - waiting for the "
+                                 "next chunk to confirm before alerting" % (dx, dy))
+                elif sad_prev is not None and sad_prev > th["scene_sad_max"]:
+                    problems["cam_scene"] = ("camera scene changed abruptly "
+                                             "(diff %.1f vs previous chunk)" % sad_prev)
+                elif sad_zero > th["scene_sad_ref_max"]:
+                    problems["cam_drift"] = ("camera view has drifted far from session "
+                                             "start (diff %.1f)" % sad_zero)
+                if not (th["bright_lo"] <= bright <= th["bright_hi"]):
+                    problems["cam_bright"] = ("camera view brightness x%.2f of start "
+                                              "- lens covered?" % bright)
+                if not (th["contrast_lo"] <= contrast <= th["contrast_hi"]):
+                    problems["cam_contrast"] = ("camera view contrast x%.2f of start "
+                                                "- lens covered or defocused?" % contrast)
+
+            # Remember this chunk as the neighbour for the next comparison.
+            cstate["previous"] = {"stem": stem, "static": _b64(static)}
+
+    cstate["last_checked_stem"] = stem
+    cstate["last_sync_metrics"] = metrics
+    return problems, lines
+
+
+# ---------------------------------------------------------- alert plumbing
+
+def reconcile(cfg, state, problems):
+    """Decide what to send: new problems, overdue repeats, recoveries."""
+    now = time.time()
+    active = state.setdefault("active_alerts", {})
+    renotify = cfg["renotify_minutes"] * 60
+
+    fresh, repeat = [], []
+    for key, text in problems.items():
+        rec = active.get(key)
+        if rec is None:
+            active[key] = {"first": now, "last_notified": now, "text": text}
+            fresh.append(text)
+        elif now - rec["last_notified"] >= renotify:
+            rec["last_notified"] = now
+            rec["text"] = text
+            repeat.append(text)
+
+    cleared = []
+    for key in list(active):
+        if key not in problems:
+            cleared.append(active[key]["text"])
+            del active[key]
+
+    return fresh, repeat, cleared
+
+
+def compose(fresh, repeat, cleared, stamp):
+    msgs = []
+    if fresh or repeat:
+        items = fresh + ["(ongoing) " + r for r in repeat]
+        msgs.append(("CheetahMon ALERT", "%s ALERT\n%s" % (stamp, "\n".join(items))))
+    if cleared:
+        msgs.append(("CheetahMon OK", "%s recovered\n%s" % (stamp, "\n".join(cleared))))
+    return msgs
+
+
+def run_once(cfg, state, send=True, quiet=False):
+    problems, lines, notices = evaluate(cfg, state, quiet=quiet)
+    try:
+        cam_problems, cam_lines = check_camera(cfg, state, quiet=quiet)
+        problems.update(cam_problems)
+        lines.extend(cam_lines)
+    except Exception as exc:
+        problems["cam_error"] = "camera check failed: %s: %s" % (type(exc).__name__, exc)
+    for ln in lines:
+        log(ln)
+    if problems:
+        for p in problems.values():
+            log("PROBLEM: " + p)
+    else:
+        log("all checks OK")
+
+    fresh, repeat, cleared = reconcile(cfg, state, problems)
+    stamp = dt.datetime.now().strftime("%m-%d %H:%M")
+    messages = compose(fresh, repeat, cleared, stamp)
+    for n in notices:
+        log("NOTICE: " + n)
+        messages.append(("CheetahMon recording ended", "%s\n%s" % (stamp, n)))
+    for subject, body in messages:
+        if not send:
+            log("[would send] %s | %s" % (subject, body.replace("\n", " | ")))
+            continue
+        ok, detail = notify.send(cfg["notify"], subject, body)
+        log(("sent: " if ok else "SEND FAILED: ") + detail)
+        if not ok:
+            state["last_send_error"] = detail
+    save_json(STATE_PATH, state)
+    return problems

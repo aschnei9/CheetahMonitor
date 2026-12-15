@@ -1,0 +1,295 @@
+# cheetah-monitor
+
+A watchdog for [Neuralynx Cheetah](https://neuralynx.com/) electrophysiology
+recordings and an accompanying behaviour camera. Every few minutes it confirms
+the recording is still being written and still looks like itself, and pushes an
+alert to your phone when it isn't.
+
+It exists because a recording can fail quietly — a headstage works loose, a
+camera gets nudged, a disk stops accepting writes — and you find out hours
+later when the session is already lost.
+
+**No runtime dependencies.** Pure Python standard library, so it can go on an
+acquisition machine without adding packages to maintain. `ffmpeg` is needed
+only for the camera image checks, and is located at runtime.
+
+## What it checks
+
+### Recording (`.ncs`)
+
+| Check | Fires when |
+|---|---|
+| Write stall | Newest record is older than `max_write_lag_s` |
+| Slow growth | Files grew less than `min_growth_fraction` of expected since last check |
+| Channel desync | One channel falls behind the others — catches a single board dropping out while the rest keep recording |
+| Dead channel | Amplitude collapses to the quantisation floor, when that channel was alive at baseline |
+| Amplitude drop / rise | Amplitude leaves the band derived from its own opening minutes |
+| Saturation | Channel pins at the ADC rail when it previously did not |
+| Line noise | 60 Hz content rises well above baseline — the classic floating-electrode signature |
+| Timing gaps | More than `max_big_gaps` oversized inter-record gaps |
+
+### Camera
+
+| Check | Fires when |
+|---|---|
+| Camera stalled | No new chunk file written for `max_chunk_age_min` |
+| Missing pair | A finished chunk lacks its `.h264` or its `_sync_timestamp.csv` |
+| Frame count / duration / rate | Outside the configured range |
+| Dropped frames | Any inter-frame interval over `max_interval_ratio` × the median |
+| Frame numbering | `frame_in_file` not a clean `0..n-1` run, or `frame_global` skipping |
+| Chunk continuity | Frames lost across a chunk boundary |
+| Clock drift | Sensor clock vs wall clock beyond `max_clock_drift_ms` |
+| **Camera bumped** | Static scene shifted relative to session start |
+| **Lens covered** | Brightness or contrast of the wall region collapses |
+
+## Requirements
+
+* Python 3.8+
+* `ffmpeg` and `ffprobe` — only for the camera image checks. On Windows:
+  `winget install Gyan.FFmpeg`. Found automatically on `PATH` or in the
+  winget package folder; set `camera.ffmpeg` explicitly to override.
+* A [Pushover](https://pushover.net) account (recommended) and/or an SMTP
+  account for alert delivery.
+
+## Install
+
+```powershell
+git clone <your-repo-url> cheetah-monitor
+cd cheetah-monitor
+copy config.example.json config.json
+copy secrets.example.json secrets.json
+```
+
+Edit `config.json` (at minimum `data_root` and `camera.root`) and
+`secrets.json` (alert credentials), then confirm everything resolves:
+
+```powershell
+.\cheetah-monitor.ps1 check
+```
+
+That prints the paths it will use, the ffmpeg it found, and every alert route,
+without sending anything or touching state. Fix any line marked `**` before
+going further.
+
+Optionally `pip install -e .` to get a `cheetah-monitor` command on PATH;
+otherwise use the launcher or `python -m cheetahmon`.
+
+## Usage
+
+```powershell
+.\cheetah-monitor.ps1 check     # validate config, tools and alert routes
+.\cheetah-monitor.ps1 status    # read the current recording now; send nothing
+.\cheetah-monitor.ps1 once      # one full pass, sending any alerts
+.\cheetah-monitor.ps1 run       # loop at the configured interval
+.\cheetah-monitor.ps1 test      # send a test alert on every channel
+.\cheetah-monitor.ps1 reset     # clear stored baselines and camera reference
+```
+
+`cheetah-monitor.cmd` is the same thing for `cmd.exe` and double-clicking.
+Equivalent invocations:
+
+```powershell
+python -m cheetahmon status
+cheetah-monitor status --config D:\rig2\config.json
+```
+
+`status` is the one to reach for day to day — it tells you whether the rig is
+healthy right now without sending anything.
+
+### Running it continuously
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install_task.ps1
+```
+
+Registers a Scheduled Task running one check per interval as the current user,
+only while logged on: no admin rights, no stored password, no console window.
+Remove with `-Uninstall`.
+
+## Configuration
+
+`config.json` holds everything except credentials; `secrets.json` holds only
+credentials. Both are gitignored — commit the `.example.json` files instead.
+
+Runtime files (`state.json`, `monitor.log`) live beside whichever `config.json`
+is in use, so one checkout can serve several rigs:
+
+```powershell
+cheetah-monitor once --config D:\rig1\config.json
+cheetah-monitor once --config D:\rig2\config.json
+```
+
+Config is found via `--config`, then `$CHEETAHMON_CONFIG`, then `./config.json`,
+then beside the package. An explicitly named config that doesn't exist is an
+error rather than a silent fallback.
+
+### Alert channels
+
+Pushover and email both run when configured, **in parallel rather than as a
+fallback chain**. That is deliberate: a carrier email-to-SMS gateway fails
+*silently* — the SMTP hop reports success while the carrier drops the text — so
+there is no failure to fall back from. An alert counts as delivered if any
+channel got through, and every channel that didn't is still recorded in
+`monitor.log`, which is what keeps a quietly-dead route visible.
+
+**Pushover** is the route to trust: delivery is a push to the app, so no
+carrier filter sits in the path, and `priority: 1` bypasses the phone's quiet
+hours — the point for a recording that dies overnight.
+
+**Carrier email-to-SMS** is free but unreliable; carriers increasingly drop
+these. Keep it only as a secondary route.
+
+For Gmail, `smtp_password` must be a **16-character App Password**, not the
+account password — Google rejects the normal one and simply drops the
+connection, which looks like a network error rather than an auth failure.
+
+## How the baselines work
+
+### Recording
+
+Ten short windows sampled across the first `baseline_minutes` of signal,
+skipping `settle_seconds` while amplifiers settle, reduced to a **median**
+amplitude per channel so one artefact window cannot poison the reference. The
+baseline is stored and never recomputed for that session, anchoring the
+comparison to the start of the recording.
+
+Thresholds are **relative to each channel's own baseline**. On the rig this was
+built for, channels run at 1000 µV and 50000 µV input ranges simultaneously and
+amplitudes span 1.3 µV to 3100 µV, so a fixed microvolt threshold would mean
+completely different things on different channels. The dead-channel floor is
+expressed in AD units for the same reason.
+
+Each channel's tolerance is the looser of a fixed ratio around its baseline and
+the spread it actually showed while baselining. A channel that was steady gets
+a tight band; one that was already swinging widens its own band rather than
+paging every cycle.
+
+### Channels that come online late
+
+Not every source is live when Cheetah opens the files — a camera or other
+downstream kit can come up seconds or minutes later, leaving a flat noise floor
+at the head of the file. Each channel is scanned for a **sustained step up out
+of a flat noise floor**, and its baseline is measured from that onset rather
+than from file start. Baselines are captured per channel, so a source still
+dark gets baselined on a later pass.
+
+The pre-onset stretch must be genuinely flat for this to apply. A channel
+already carrying signal that suddenly jumps — saturation, for instance — is
+**not** treated as a late start, so the fault still alerts.
+
+### Which camera folder
+
+The video share holds one folder per animal, so the directory changes with the
+subject. Point `camera.root` at the parent and leave `camera.subdir` as
+`"auto"`: it watches whichever folder has been written to most recently,
+preferring one active since the current recording started, so a previous
+animal's folder cannot win merely by being the newest thing on the share. Set
+`subdir` to a folder name to pin it. If `root` already points at a folder
+containing video, that is used directly.
+
+Changing animal invalidates the camera reference automatically, as does
+starting a new recording session.
+
+### Camera
+
+Each finished chunk is decoded at low resolution, ~40 frames spread across it,
+reduced to a per-pixel **median** — the static scene.
+
+The animal is frequently asleep, and may not move for an entire chunk, so the
+median does **not** reliably erase it. Anything that simply diffs frames would
+fire every time the animal finally moves. Three things make this robust:
+
+1. **A bump translates the whole scene coherently.** The detector estimates a
+   global shift and only calls it a bump when a non-zero offset *explains* the
+   difference. The animal moving changes one region and no shift explains it.
+2. **Comparison is restricted to a mask** of the arena wall and rim, built from
+   texture rather than brightness — on this rig the pale wall and the bedding
+   sit at nearly the same grey level. Temporal stability then drops bedding the
+   animal disturbs, and dark structures that move on their own (the animal's
+   outline, a tether) are excluded while enough bright structure remains.
+3. **Position is judged against session start; sudden change against the
+   previous chunk.** Raw difference from session start grows all session as
+   bedding is rearranged — measured 5.7 after an hour and 14.7 after ninety
+   minutes on a healthy rig — so testing abrupt change against the reference
+   would drift into a false alarm.
+4. **A bump must be seen twice before it alerts.** The shift estimate itself
+   wanders by a pixel or three late in a long session once enough masked
+   bedding has moved — measured (0,−1) at 90 minutes and (−3,+3) at 135
+   minutes on a camera that had not moved. A real bump holds its new position
+   indefinitely; alignment noise lands somewhere different each time. Costs
+   one cycle of delay.
+
+The reference is anchored to the first camera chunk at or after the recording
+session start, so a camera already knocked askew never becomes the definition
+of normal.
+
+Measured separation between real chunks and injected faults:
+
+| | shift | diff | brightness | contrast |
+|---|---|---|---|---|
+| real consecutive chunks | (0,0) | 0.8–1.9 | ×1.00 | ×1.00 |
+| 16 px bump (re-encoded video) | (−2,−1) exact | 27.3 | ×1.00 | ×1.53 |
+| lens half covered | — | 37.6 | **×0.36** | ×2.68 |
+| lens fully blocked | — | 14.0 | ×0.87 | **×0.00** |
+
+A fully blocked lens barely changes brightness — only the contrast collapse
+catches it. Across twelve injected faults (shifts to 20 px, rotations 2°–45°,
+a 180° flip, occlusion) all twelve alert while the unchanged scene stays
+silent.
+
+## Alert behaviour
+
+A new problem alerts immediately. One that persists repeats only every
+`renotify_minutes` rather than every cycle. When it clears you get a short
+recovery message. A session Cheetah closes cleanly is recognised via the
+`-TimeClosed` header field, so ending a recording normally does **not** page
+you.
+
+## Tuning
+
+If you get a false alarm, widen the relevant ratio in `config.json`, or add the
+channel to `exclude_channels` (ignore entirely) or `amplitude_exempt` (keep
+stall and desync checks, skip amplitude).
+
+Some traces are episodic by nature and cannot be amplitude-checked at all. On
+the original rig one channel ranged from 0.9 µV to 40,652 µV and saturated up
+to 45% of samples within a single session; it lives in `amplitude_exempt`.
+
+After changing `baseline_minutes` or `settle_seconds`, run `reset` to drop
+stored baselines.
+
+## Repository layout
+
+```
+cheetahmon/
+  cli.py           command line
+  core.py          check logic and alert state machine
+  ncs.py           Neuralynx .ncs reader
+  signalstats.py   amplitude, saturation, line noise, timing
+  camera.py        chunk discovery and sync-timestamp QC
+  videocheck.py    static-scene analysis
+  notify.py        Pushover and SMTP delivery
+  paths.py         config/runtime/ffmpeg resolution
+config.example.json
+secrets.example.json
+install_task.ps1   Scheduled Task registration
+cheetah-monitor.ps1 / .cmd   launchers
+```
+
+## Notes and limitations
+
+* Written against Cheetah 6.4.2 / DigitalLynx SX, `.ncs` FileVersion 3.4,
+  1044-byte records of 512 samples. Other configurations may differ.
+* Cheetah timestamps are microseconds since the Unix epoch expressed in
+  **local** time; the camera's `wall_time` in these files is **true UTC**. The
+  code keeps them straight rather than converting one to match the other.
+* Record timestamps come from the acquisition PC's clock. Slow drift is
+  harmless because the write-lag check compares against that same clock, but a
+  clock *stepped* mid-recording can produce one spurious stall or recovery
+  message.
+* The camera image checks read a full chunk over the network each cycle.
+  Raise `decode_timeout_s` if that share is slow.
+
+## License
+
+Not yet chosen — add a `LICENSE` file before making the repository public.
