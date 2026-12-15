@@ -266,6 +266,39 @@ catches it. Across twelve injected faults (shifts to 20 px, rotations 2°–45°
 a 180° flip, occlusion) all twelve alert while the unchanged scene stays
 silent.
 
+## Archiving finished sessions
+
+With `archive.enabled`, a session is copied to `archive.dest_root` once it is
+over — either closed cleanly, or stalled for `after_stall_minutes` (default
+15, well past the stall alert) so that a recording which died is archived too.
+
+Copying happens **only after the recording ends**; nothing touches the network
+during acquisition. Measured here: ~80 MB/s to the share, so a 6.7 GB session
+takes about 80 seconds and a 16 GB one about 3.5 minutes. The Scheduled Task
+is registered with `IgnoreNew`, so a tick that lands mid-copy is skipped
+rather than starting a second one.
+
+Three properties matter more than speed:
+
+* **Never overwrite.** An existing destination gets `_2`, `_3`, and so on. The
+  chosen name is recorded in `state.json`, so a resumed copy continues into
+  the same folder instead of creating a sibling.
+* **Resumable.** A file already present at the right size is skipped, so an
+  interrupted copy continues rather than restarting. Files are written to a
+  `.cheetahmon-part` name and renamed on completion, so a half-written file
+  can never be mistaken for a finished one.
+* **Verified.** Names and sizes are compared against the source before the
+  archive is called done, and a leftover `.part` file fails verification. A
+  silent partial copy of the only record of an experiment is worse than an
+  obvious failure, so a failed verify raises an alert and leaves the session
+  marked unarchived.
+
+The copy is recursive. A Cheetah session contains a `ConfigurationLog` folder
+holding `CheetahLastConfiguration.cfg` — how the rig was set up — and a
+top-level-only copy would silently leave that behind.
+
+The original stays on the local disk; nothing is deleted automatically.
+
 ## Alert behaviour
 
 A new problem alerts immediately. One that persists repeats only every

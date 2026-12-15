@@ -105,5 +105,12 @@
     "owner": "YOUR NAME",
     "min_seconds": 6,
     "lines": []
+  },
+  "archive": {
+    "enabled": false,
+    "dest_root": "",
+    "after_stall_minutes": 15,
+    "verify": true,
+    "min_free_gb": 20
   }
 }

@@ -8,7 +8,7 @@ import json
 import os
 import time
 
-from . import camera, ncs, notify, paths, signalstats, videocheck
+from . import archive, camera, ncs, notify, paths, signalstats, videocheck
 
 # Set by configure() before any check runs; the runtime files sit beside
 # whichever config.json was chosen, so one checkout can serve several rigs.
@@ -138,6 +138,65 @@ def session_is_closed(session_path):
     # started and stopped before data accumulated. Its header still carries
     # -TimeClosed, so judge on that rather than reporting "not closed".
     return ncs.is_closed_cleanly(fallback) if fallback else False
+
+
+def maybe_archive(cfg, state, session, sname, reason, lines, notices, problems):
+    """Copy a finished session to long-term storage, once.
+
+    `reason` is how we concluded it was over - a clean close, or a stall long
+    enough that it is clearly not coming back.
+    """
+    acfg = cfg.get("archive") or {}
+    if not acfg.get("enabled") or not acfg.get("dest_root"):
+        return
+
+    sess_state = state.setdefault("sessions", {}).setdefault(sname, {})
+    arc = sess_state.setdefault("archive", {})
+    if arc.get("done"):
+        return
+
+    dest_root = acfg["dest_root"]
+    if not os.path.isdir(dest_root):
+        try:
+            os.makedirs(dest_root, exist_ok=True)
+        except OSError as exc:
+            problems["archive:" + sname] = ("cannot reach archive destination %s: %s"
+                                            % (dest_root, exc))
+            return
+
+    # Pick the destination once and remember it. Choosing again on a resumed
+    # copy would see the half-finished folder and create a _2 beside it.
+    dst = arc.get("dest")
+    if not dst:
+        dst = archive.unique_destination(dest_root, sname)
+        arc["dest"] = dst
+        arc["started_epoch"] = time.time()
+    lines.append("archive: %s (%s) -> %s" % (sname, reason, os.path.basename(dst)))
+
+    res = archive.copy_session(session, dst, log=log,
+                               min_free_gb=acfg.get("min_free_gb", 0))
+    if not res.get("ok"):
+        arc["last_error"] = res.get("error")
+        problems["archive:" + sname] = ("archiving %s failed: %s"
+                                        % (sname, res.get("error")))
+        return
+
+    if acfg.get("verify", True):
+        ok, issues = archive.verify(session, dst)
+        if not ok:
+            arc["last_error"] = "; ".join(issues[:3])
+            problems["archive:" + sname] = ("archive of %s did not verify: %s"
+                                            % (sname, "; ".join(issues[:3])))
+            return
+
+    arc["done"] = True
+    arc["finished_epoch"] = time.time()
+    arc.pop("last_error", None)
+    problems.pop("archive:" + sname, None)
+    notices.append(("CheetahMon archived",
+                    "archived %s to %s (%d files, %.1f GB)"
+                    % (sname, os.path.basename(dst), res.get("files", 0),
+                       (res.get("bytes", 0) or 0) / 1e9)))
 
 
 def describe_ending(session_path, sname):
@@ -346,9 +405,12 @@ def evaluate(cfg, state, quiet=False):
     if closed:
         lines.append("session closed cleanly by Cheetah")
         if cfg.get("notify_on_session_end", True) and not sess_state.get("end_announced"):
-            notices.append(describe_ending(session, sname))
+            notices.append(("CheetahMon recording ended",
+                            describe_ending(session, sname)))
             sess_state["end_announced"] = True
         sess_state["closed"] = True
+        maybe_archive(cfg, state, session, sname, "closed cleanly",
+                      lines, notices, problems)
         return problems, lines, notices
 
     chans = active_channels(session, cfg.get("channels", "auto"),
@@ -391,6 +453,15 @@ def evaluate(cfg, state, quiet=False):
 
     if lag_s is not None and lag_s > th["max_write_lag_s"]:
         problems["stalled"] = "file stalled: no new data for %.0fs" % lag_s
+        # A recording that died never gets a -TimeClosed, so a long stall is
+        # the only signal that it is over. Wait well past the alert threshold
+        # before archiving, so a brief hiccup the rig recovers from does not
+        # trigger a copy of a session that is still running.
+        after = (cfg.get("archive") or {}).get("after_stall_minutes", 15)
+        if lag_s > after * 60:
+            maybe_archive(cfg, state, session, sname,
+                          "stalled %.0f min" % (lag_s / 60.0),
+                          lines, notices, problems)
     elif prev_bytes is not None and prev_time:
         elapsed = time.time() - prev_time
         grew = total_bytes - prev_bytes
@@ -839,9 +910,9 @@ def run_once(cfg, state, send=True, quiet=False):
     fresh, repeat, cleared = reconcile(cfg, state, problems)
     stamp = dt.datetime.now().strftime("%m-%d %H:%M")
     messages = compose(fresh, repeat, cleared, stamp)
-    for n in notices:
-        log("NOTICE: " + n)
-        messages.append(("CheetahMon recording ended", "%s\n%s" % (stamp, n)))
+    for subject, text in notices:
+        log("NOTICE: " + text)
+        messages.append((subject, "%s\n%s" % (stamp, text)))
     for subject, body in messages:
         if not send:
             log("[would send] %s | %s" % (subject, body.replace("\n", " | ")))
