@@ -22,6 +22,7 @@
 param(
     [switch]$Uninstall,
     [switch]$Status,
+    [switch]$Quiet,          # run with no window at all
     [string]$TaskName = "CheetahRecordingWatchdog"
 )
 
@@ -40,25 +41,35 @@ if ($Status) {
     return
 }
 
-# pythonw.exe runs without a console window.
-function Find-Pythonw {
+# By default the task runs in a VISIBLE console (python.exe + task_runner.py)
+# that says what this is and who owns it. An unexplained window appearing
+# every few minutes on a shared machine looks like something to worry about;
+# a labelled one answers the question before it is asked. -Quiet uses
+# pythonw.exe and shows nothing.
+function Find-Python([string]$exe) {
     if ($env:CHEETAHMON_PYTHON) {
-        $w = $env:CHEETAHMON_PYTHON -replace "python\.exe$", "pythonw.exe"
-        if (Test-Path $w) { return $w }
+        $p = $env:CHEETAHMON_PYTHON -replace "pythonw?\.exe$", $exe
+        if (Test-Path $p) { return $p }
     }
     $local = Join-Path $env:LOCALAPPDATA "Programs\Python"
     if (Test-Path $local) {
-        $f = Get-ChildItem $local -Filter pythonw.exe -Recurse -ErrorAction SilentlyContinue |
+        $f = Get-ChildItem $local -Filter $exe -Recurse -ErrorAction SilentlyContinue |
              Sort-Object FullName -Descending | Select-Object -First 1
         if ($f) { return $f.FullName }
     }
-    $c = Get-Command pythonw -ErrorAction SilentlyContinue
+    $name = [IO.Path]::GetFileNameWithoutExtension($exe)
+    $c = Get-Command $name -ErrorAction SilentlyContinue
     if ($c -and $c.Source -notlike "*WindowsApps*") { return $c.Source }
-    throw "No pythonw.exe found. Set CHEETAHMON_PYTHON, or install Python 3."
+    throw "No $exe found. Set CHEETAHMON_PYTHON, or install Python 3."
 }
 
-$pythonw = Find-Pythonw
-$runner = Join-Path $here "task_runner.pyw"
+if ($Quiet) {
+    $pythonw = Find-Python "pythonw.exe"
+    $runner = Join-Path $here "task_runner.pyw"
+} else {
+    $pythonw = Find-Python "python.exe"
+    $runner = Join-Path $here "task_runner.py"
+}
 $config = Join-Path $here "config.json"
 
 foreach ($p in @($runner, $config)) {
@@ -77,6 +88,30 @@ $cmd = "`"$pythonw`" `"$runner`""
 
 schtasks /create /tn $TaskName /tr $cmd /sc minute /mo $interval /f
 if ($LASTEXITCODE -ne 0) { throw "schtasks failed to create the task (exit $LASTEXITCODE)." }
+
+# schtasks cannot set a description, so add one through the COM API. Anyone
+# who finds this task in Task Scheduler should be able to see what it is and
+# whose it is without having to guess.
+$owner = $cfg.console_banner.owner
+if (-not $owner) { $owner = "the lab" }
+try {
+    $svc = New-Object -ComObject "Schedule.Service"
+    $svc.Connect()
+    $folder = $svc.GetFolder("\")
+    $task = $folder.GetTask($TaskName)
+    $def = $task.Definition
+    $def.RegistrationInfo.Author = $owner
+    $def.RegistrationInfo.Description =
+        "CheetahMonitor, owned by $owner. Checks every $interval minutes that the " +
+        "Neuralynx Cheetah recording and the behaviour camera are running correctly, " +
+        "and alerts on failure. Reads only the recording files and the video share; " +
+        "it does not monitor use of this computer. Source and documentation: $here"
+    # 6 = TASK_CREATE_OR_UPDATE, 3 = TASK_LOGON_INTERACTIVE_TOKEN
+    $folder.RegisterTaskDefinition($TaskName, $def, 6, $null, $null, 3) | Out-Null
+    "Task description set (visible in Task Scheduler)."
+} catch {
+    "Note: could not set the task description ($($_.Exception.Message))."
+}
 
 ""
 "Registered '$TaskName': one check every $interval minutes."

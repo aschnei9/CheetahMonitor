@@ -98,5 +98,12 @@
     "reference_chunk": "session_start",
     "subdir": "auto"
   },
-  "notify_on_session_end": true
+  "notify_on_session_end": true,
+  "console_banner": {
+    "enabled": true,
+    "title": "CheetahMonitor",
+    "owner": "YOUR NAME",
+    "min_seconds": 6,
+    "lines": []
+  }
 }

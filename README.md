@@ -103,8 +103,37 @@ powershell -ExecutionPolicy Bypass -File install_task.ps1
 ```
 
 Registers a Scheduled Task running one check per interval as the current user,
-only while logged on: no admin rights, no stored password, no console window.
-Remove with `-Uninstall`.
+only while logged on: no admin rights, no stored password. Remove with
+`-Uninstall`, inspect with `-Status`.
+
+### The window that appears
+
+By default each run shows a console for a few seconds naming the tool and its
+owner:
+
+```
+============================================================================
+                      CheetahMonitor - Your Name
+============================================================================
+  CheetahMonitor by Your Name is active.
+  It checks every 5 minutes that the Cheetah electrophysiology recording
+  and the behaviour camera are still running correctly ...
+  If you are not Your Name, please let them know if you are
+  recording on this computer.
+============================================================================
+```
+
+This is deliberate. On a shared acquisition machine an unexplained window
+appearing every few minutes reasonably looks like something to worry about,
+and a colleague who sees it should be able to tell what it is without asking
+anyone. Edit the wording under `console_banner` in `config.json`; the task is
+also registered with an author and description visible in Task Scheduler.
+
+Install with `-Quiet` to show nothing at all.
+
+Note that ffmpeg subprocesses are launched with `CREATE_NO_WINDOW`. Without
+that they open their own console on every camera check — which is where an
+unexplained flashing window comes from if you see one.
 
 ## Configuration
 

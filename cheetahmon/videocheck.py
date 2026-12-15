@@ -23,12 +23,19 @@ Needs ffmpeg for decoding; everything else is stdlib.
 import os
 import subprocess
 
+# Launched from a windowless parent (pythonw under the Scheduled Task), each
+# ffmpeg call would otherwise open its own console for as long as it decodes -
+# an unexplained black window appearing every few minutes, which is both
+# distracting and a fair thing for a colleague to find suspicious.
+CREATE_NO_WINDOW = 0x08000000
+_NO_WINDOW = {"creationflags": CREATE_NO_WINDOW} if os.name == "nt" else {}
+
 
 def probe_size(ffprobe, path):
     out = subprocess.run(
         [ffprobe, "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path],
-        capture_output=True, text=True, timeout=120)
+        capture_output=True, text=True, timeout=120, **_NO_WINDOW)
     try:
         w, h = out.stdout.strip().split("x")[:2]
         return int(w), int(h)
@@ -43,7 +50,7 @@ def sample_gray(ffmpeg, path, n_frames, total_frames, width, height, timeout=300
     cmd = [ffmpeg, "-v", "error", "-f", "h264", "-r", "30", "-i", path,
            "-vf", vf, "-fps_mode", "passthrough",
            "-f", "rawvideo", "-pix_fmt", "gray", "-"]
-    p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    p = subprocess.run(cmd, capture_output=True, timeout=timeout, **_NO_WINDOW)
     if p.returncode != 0:
         raise RuntimeError("ffmpeg failed: %s" % p.stderr.decode("utf-8", "replace")[:300])
     size = width * height
