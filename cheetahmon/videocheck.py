@@ -299,6 +299,45 @@ def best_shift(ref, cur, w, h, max_shift, weight=None):
     return best[0], best[1], best[2], (zero if zero is not None else best[2])
 
 
+def consensus_shift(ref, cur, w, h, mask, max_shift, tile=30, min_tile_px=120):
+    """Estimate the shift independently per tile and see whether they agree.
+
+    A camera that moved translates every part of the scene by the same
+    amount. So the test for "did it move" is not how big the estimate is but
+    whether independent regions produce the *same* estimate.
+
+    This matters because the wall is low in texture: matching it is
+    ill-conditioned, and a single whole-mask estimate happily returns a
+    confident-looking number that is really an average of unrelated local
+    minima. Measured on a camera that had not moved, tiles returned
+    (-3,+6), (+6,-6), (-1,+6), (+1,+6) - no translation explains that. On an
+    injected shift, 8-9 of 10 tiles agreed and the median recovered the
+    applied value exactly.
+
+    Returns (dx, dy, agreement, n_tiles) with agreement in 0..1.
+    """
+    tiles = []
+    for ty in range(0, h, tile):
+        for tx in range(0, w, tile):
+            wgt = bytearray(w * h)
+            n = 0
+            for i in range(w * h):
+                if mask[i] and tx <= i % w < tx + tile and ty <= i // w < ty + tile:
+                    wgt[i] = 1
+                    n += 1
+            if n >= min_tile_px:
+                tiles.append(bytes(wgt))
+    if len(tiles) < 3:
+        return 0, 0, 0.0, len(tiles)
+
+    est = [best_shift(ref, cur, w, h, max_shift, weight=t)[:2] for t in tiles]
+    dxs = sorted(e[0] for e in est)
+    dys = sorted(e[1] for e in est)
+    mx, my = dxs[len(dxs) // 2], dys[len(dys) // 2]
+    agree = sum(1 for e in est if abs(e[0] - mx) <= 1 and abs(e[1] - my) <= 1)
+    return mx, my, agree / float(len(est)), len(est)
+
+
 def masked_sad(ref, cur, weight):
     """Mean absolute difference at zero offset over the weighted pixels.
 

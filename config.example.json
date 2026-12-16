@@ -76,7 +76,9 @@
       "scene_sad_ref_max": 8.0,
       "bump_repeat_tolerance_px": 1,
       "restart_gap_s": 600,
-      "report_restart": false
+      "report_restart": false,
+      "min_tile_agreement": 0.3,
+      "drift_shift_px": 8
     },
     "video": {
       "enabled": true,
@@ -100,7 +102,9 @@
       "arena_motion_percentile": 0.7,
       "arena_radius_quantile": 0.9,
       "arena_margin": 1.0,
-      "arena_min_pixels": 200
+      "arena_min_pixels": 200,
+      "consensus_tile_px": 30,
+      "consensus_min_tile_px": 120
     },
     "reference_chunk": "session_start",
     "subdir": "auto"

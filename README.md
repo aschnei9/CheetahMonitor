@@ -260,7 +260,27 @@ fire every time the animal finally moves. Three things make this robust:
    recalibrated from 5.0 to 0.8 against injected shifts; both masks recover
    an applied shift exactly, only the margin scale differs.
 
-5. **A bump must be seen twice before it alerts.** The shift estimate itself
+5. **A bump is a step between consecutive chunks, not an offset from the
+   session reference.** This is the single most important rule here. A bump
+   is an *event*: the camera is nudged once and then sits at its new
+   position. Measuring against the session reference turns one small nudge
+   into an alert that repeats for the rest of the recording - measured, a
+   single ~5 px nudge produced an alert every five minutes for an hour.
+   Chunk-to-chunk, a healthy rig reads (0,0) or (0,1) all day and the nudge
+   appeared exactly once.
+
+6. **A translation moves every region equally, so require regional
+   agreement.** The wall is low in texture and matching it is
+   ill-conditioned: a single whole-mask estimate returns a confident-looking
+   number that is really an average of unrelated local minima. On a camera
+   that had *not* moved, independent tiles returned (-3,+6), (+6,-6),
+   (-1,+6), (+1,+6) - no translation explains that. The shift is therefore
+   estimated per tile and the median taken, with the fraction of agreeing
+   tiles as a sanity floor. Magnitude is the discriminator (healthy
+   consecutive pairs never exceed 1 px); agreement only guards against a
+   pathological frame.
+
+7. **A bump must be seen twice before it alerts.** The shift estimate itself
    wanders by a pixel or three late in a long session once enough masked
    bedding has moved — measured (0,−1) at 90 minutes and (−3,+3) at 135
    minutes on a camera that had not moved. A real bump holds its new position

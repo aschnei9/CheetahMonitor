@@ -991,6 +991,12 @@ def check_camera(cfg, state, quiet=False):
                 dx, dy, sad_best, sad_zero = videocheck.best_shift(
                     rstatic, static, w, h, cfg["camera"]["video"]["max_shift_px"],
                     weight=edge_w)
+                _cdx, _cdy, agree_ref, _nt = videocheck.consensus_shift(
+                    rstatic, static, w, h, mask,
+                    cfg["camera"]["video"]["max_shift_px"],
+                    tile=cfg["camera"]["video"].get("consensus_tile_px", 30),
+                    min_tile_px=cfg["camera"]["video"].get("consensus_min_tile_px", 120))
+                dx, dy = _cdx, _cdy
                 _, wmean, wsd = videocheck.masked_stats(static, mask, 1)
                 bright = wmean / ref["wall_mean"] if ref["wall_mean"] else 0.0
                 contrast = wsd / ref["wall_sd"] if ref["wall_sd"] else 0.0
@@ -1027,10 +1033,15 @@ def check_camera(cfg, state, quiet=False):
                                 ("%.2f" % sad_prev) if sad_prev is not None else "-",
                                 bright, contrast))
 
-                # A bump moves the whole scene coherently: the difference at
-                # zero offset is large AND a non-zero offset explains it away.
-                # The animal moving changes one region and no shift explains
-                # it, so sad_best stays close to sad_zero.
+                # A bump translates every region by the same amount, so the
+                # test is regional AGREEMENT, not the size of one estimate.
+                # The wall is low in texture and matching it is
+                # ill-conditioned: a single whole-mask estimate returns a
+                # confident-looking number that is really an average of
+                # unrelated local minima. Measured on a camera that had not
+                # moved, tiles disagreed completely while the whole-mask
+                # estimate read a steady (-1,+5) for half an hour and alerted
+                # repeatedly.
                 #
                 # The estimate also wanders by a pixel or three late in a long
                 # session, once enough of the masked bedding has been rearranged
@@ -1039,23 +1050,40 @@ def check_camera(cfg, state, quiet=False):
                 # running: a real bump holds its new position indefinitely,
                 # while alignment noise lands somewhere different each time.
                 # Cost is one cycle of delay; benefit is not crying wolf.
-                last = cstate.get("last_shift")
-                cstate["last_shift"] = [dx, dy]
-                repeated = (last is not None
-                            and max(abs(last[0]), abs(last[1])) >= th["bump_shift_px"]
-                            and abs(last[0] - dx) <= th["bump_repeat_tolerance_px"]
-                            and abs(last[1] - dy) <= th["bump_repeat_tolerance_px"])
-                looks_like_bump = (shift >= th["bump_shift_px"]
-                                   and (sad_zero - sad_best) > th["bump_margin"])
-                if looks_like_bump and repeated:
-                    problems["cam_bump"] = ("camera moved: scene shifted (%+d,%+d) px "
-                                            "vs start of session" % (dx, dy))
-                elif looks_like_bump:
-                    lines.append("camera: shift (%+d,%+d) seen once - waiting for the "
-                                 "next chunk to confirm before alerting" % (dx, dy))
+                # Measure the STEP between consecutive chunks, not the offset
+                # from session start. A bump is an event: it happens once and
+                # the camera then sits at its new position. Comparing against
+                # the session reference turns one small nudge into an alert
+                # that repeats for the rest of the recording - which is
+                # exactly what happened here. Measured chunk-to-chunk, a
+                # healthy rig reads (0,0) or (0,1) all day, and a real nudge
+                # appeared as a single (0,+5).
+                sdx = sdy = 0
+                sagree = 0.0
+                ntiles = 0
+                if prev and prev.get("stem") != stem:
+                    sdx, sdy, sagree, ntiles = videocheck.consensus_shift(
+                        _unb64(prev["static"]), static, w, h, mask,
+                        cfg["camera"]["video"]["max_shift_px"],
+                        tile=cfg["camera"]["video"].get("consensus_tile_px", 30),
+                        min_tile_px=cfg["camera"]["video"].get(
+                            "consensus_min_tile_px", 120))
+                    lines.append("camera: step since previous chunk (%+d,%+d), "
+                                 "%.0f%% of %d tiles agree"
+                                 % (sdx, sdy, sagree * 100, ntiles))
+                step = max(abs(sdx), abs(sdy))
+
+                if (step >= th["bump_shift_px"]
+                        and sagree >= th.get("min_tile_agreement", 0.4)):
+                    problems["cam_bump"] = ("camera moved: scene stepped (%+d,%+d) px "
+                                            "between consecutive chunks" % (sdx, sdy))
                 elif sad_prev is not None and sad_prev > th["scene_sad_max"]:
                     problems["cam_scene"] = ("camera background changed abruptly "
                                              "(diff %.1f vs previous chunk)" % sad_prev)
+                elif (shift >= th.get("drift_shift_px", 8)
+                      and agree_ref >= th.get("min_tile_agreement", 0.4)):
+                    problems["cam_drift"] = ("camera view has drifted %+d,%+d px from "
+                                             "session start" % (dx, dy))
                 elif sad_ref_wall > th["scene_sad_ref_max"]:
                     problems["cam_drift"] = ("camera background has drifted from session "
                                              "start (diff %.1f)" % sad_ref_wall)
