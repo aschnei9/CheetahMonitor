@@ -66,7 +66,7 @@
       "max_clock_drift_ms": 150,
       "max_missing_between_chunks": 0,
       "max_rollover_gap_s": 2.0,
-      "bump_shift_px": 2,
+      "bump_shift_px": 3,
       "bump_margin": 0.8,
       "scene_sad_max": 4.0,
       "bright_lo": 0.75,
@@ -171,5 +171,7 @@
       "required": false
     }
   },
-  "alerts_in_session": true
+  "alerts_in_session": true,
+  "min_baseline_uv": 10.0,
+  "_channels_note": "'auto' watches every channel that is recording. A list restricts monitoring to those channels. Channels below min_baseline_uv are watched for stalls but never amplitude-judged, since a ratio on a noise channel is meaningless."
 }

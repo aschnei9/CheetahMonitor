@@ -462,6 +462,13 @@ near twice its median a few times an hour - against a fixed ceiling that is a
 guaranteed false alarm, and no threshold fixes it, because the distinguishing
 feature is duration rather than size.
 
+**A channel with no signal is never amplitude-judged.** Ratios are
+meaningless below an absolute floor: one channel here sits at 1.9 uV of
+noise, so 3 uV of ordinary drift reads as 270% and alerts about nothing.
+Channels below `min_baseline_uv` are still watched for stalls and desync -
+that coverage is free and catches a board dropping out - but their amplitude
+is not judged.
+
 **Channels driven in bursts are detected, not configured.** A channel that
 alternates between silent and active cannot be judged against a single
 baseline. The character window (`character.minutes`, 20) measures how often a

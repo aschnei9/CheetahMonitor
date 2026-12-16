@@ -674,6 +674,17 @@ def evaluate(cfg, state, quiet=False):
             ratio = st["sd_uv"] / b["sd_uv"] if b["sd_uv"] > 1e-9 else 0.0
             desc += " (%.0f%% of base %.1f)" % (ratio * 100, b["sd_uv"])
 
+            # A channel carrying no signal cannot be judged by ratio. One
+            # here sits at 1.9 uV of noise, so 3 uV of drift reads as 270%
+            # and alerts about nothing. Below an absolute floor the ratio is
+            # meaningless, so say so and move on.
+            if b["sd_uv"] < cfg.get("min_baseline_uv", 10.0):
+                if not quiet:
+                    lines.append("  %s (below %.0fuV - no signal to judge)"
+                                 % (desc, cfg.get("min_baseline_uv", 10.0)))
+                sess_state.setdefault("pending", {}).pop(c, None)
+                continue
+
             # Dead-channel floor in AD units, not microvolts: this rig mixes
             # 1000 uV and 50000 uV input ranges, so a fixed uV threshold would
             # mean totally different things on different channels.
