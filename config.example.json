@@ -129,5 +129,30 @@
     "episodic_spread": 20.0,
     "min_transitions": 4
   },
-  "amplitude_confirmations": 2
+  "amplitude_confirmations": 2,
+  "channel_roles": {
+    "CSC38": {
+      "role": "pulse_code",
+      "enabled": true,
+      "_what": "bucket camera self-identifying sync code (bucket_video.py GPIO21)",
+      "period_s": 10.0,
+      "duration_range_s": [
+        0.5,
+        2.5
+      ],
+      "window_seconds": 90,
+      "min_rate_fraction": 0.5,
+      "max_rate_fraction": 2.0,
+      "duration_slack_s": 0.3,
+      "min_duration_spread_s": 0.4
+    },
+    "CSC39": {
+      "role": "duty_cycle",
+      "enabled": true,
+      "_what": "rotor motor drive; measured ~31 s cycle",
+      "period_s": 31.0,
+      "window_seconds": 180,
+      "required": false
+    }
+  }
 }

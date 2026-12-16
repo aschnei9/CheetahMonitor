@@ -340,6 +340,61 @@ Both are rendered with no plotting library: a raw RGB buffer handed to ffmpeg
 for PNG encoding and text. Rendering costs ~0.1 s; the amplitude profile
 behind it ~0.3 s for 12 channels over an hour.
 
+## Channel roles
+
+Most channels can only be judged against their own past — "amplitude changed
+30%" and an argument about thresholds. A few carry signals whose expected
+behaviour is known in advance, and those are checked against that spec
+instead, which is both more sensitive and less arguable. Declare them in
+`channel_roles`; a channel with a role is not amplitude-judged.
+
+### `pulse_code`
+
+A self-identifying sync code: one HIGH pulse of random duration once per
+period, used to align video to ephys. Checks the rate, the duration range,
+and that durations still *vary* — if the randomisation fails the code stops
+being self-identifying and alignment quietly breaks while every other signal
+still looks perfect.
+
+```json
+"CSC38": {"role": "pulse_code", "period_s": 10.0, "duration_range_s": [0.5, 2.5]}
+```
+
+Measured against the generator on two sessions: period lands on exactly
+10.00 s and durations fall in 0.53–2.45 s, matching `pulse_period_s = 10.0`
+and `pulse_duration_range_s = (0.5, 2.5)` in the Pi script.
+
+Two implementation details that are easy to get wrong:
+
+* **Detect edges, not levels.** The input is AC-coupled (0.1 Hz high-pass),
+  so a held level decays rather than staying put. A peak-to-peak envelope
+  collapses in the middle of a long pulse and splits one pulse into
+  fragments — which inflated the count by a third before this was fixed.
+* **Detect the polarity, don't assume it.** These inputs are recorded
+  inverted (`-InputInverted True`). Pairing the wrong way measures the *gaps
+  between* pulses rather than the pulses: 7.8–9.5 s instead of 0.5–2.5 s.
+  Both pairings are measured and the one matching the spec is kept.
+
+**What it does and does not catch.** The pulse thread is free-running: on the
+rig this was built for it was emitting before the camera began recording and
+kept emitting through a watchdog restart of video capture. So it is a
+*liveness check on the camera process*, not on recording. It catches the
+process dying or hanging — the failure that cost 1.6 h of video in an earlier
+session, where pulses stopped entirely — and it catches it within one window
+rather than waiting for a file that never arrives. It does not catch video
+capture restarting while the process survives; the chunk-gap check covers
+that.
+
+### `duty_cycle`
+
+A drive signal that alternates with a known period, such as a motor. Confirms
+the cycle is present and reports which phase is which.
+
+> Note for this rig: the measured cycle is ~31 s (about 24 s active, ~7 s of
+> exactly flat line), and which phase means "driven" cannot be determined
+> from the trace alone. Correlate it against video motion once before relying
+> on the phase.
+
 ## Why it stays quiet
 
 Two days of live running produced 23 alerts, nearly all false. What each one

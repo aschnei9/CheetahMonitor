@@ -8,7 +8,7 @@ import json
 import os
 import time
 
-from . import archive, camera, ncs, notify, paths, plot, signalstats, videocheck
+from . import archive, camera, ncs, notify, paths, plot, roles, signalstats, videocheck
 
 # Set by configure() before any check runs; the runtime files sit beside
 # whichever config.json was chosen, so one checkout can serve several rigs.
@@ -596,9 +596,36 @@ def evaluate(cfg, state, quiet=False):
     if pending:
         lines.append("baseline pending: %s" % ", ".join(sorted(pending)))
 
+    # --- channels with a declared role ------------------------------------
+    # These carry signals whose expected behaviour is known in advance, so
+    # they are checked against that spec rather than against their own past.
+    # Far more sensitive: "no sync pulse for 90 s" is a hard fault visible in
+    # seconds, where amplitude monitoring needs minutes and a threshold
+    # argument. Such channels are not amplitude-judged at all.
+    channel_roles = cfg.get("channel_roles") or {}
+    for c in sorted(chans):
+        spec = channel_roles.get(c)
+        if not spec or not spec.get("enabled", True):
+            continue
+        rm, rprobs = roles.check(c, chans[c], spec, cfg)
+        for i, text in enumerate(rprobs):
+            problems["role%d:%s" % (i, c)] = text
+        if rm and not quiet:
+            if spec.get("role") == "pulse_code":
+                lines.append("  %s [%s] %d pulses, %.2f-%.2f s, period %.1f s"
+                             % (c, spec["role"], rm.get("pulses", 0),
+                                rm.get("dur_min", 0), rm.get("dur_max", 0),
+                                rm.get("period_med", 0)))
+            else:
+                lines.append("  %s [%s] %d cycles, on %.1f s, period %.1f s"
+                             % (c, spec["role"], rm.get("cycles", 0),
+                                rm.get("on_med", 0), rm.get("period_med", 0)))
+
     # --- per-channel comparison -------------------------------------------
     exempt = set(cfg.get("amplitude_exempt", []))
     for c in sorted(chans):
+        if c in channel_roles and channel_roles[c].get("enabled", True):
+            continue        # judged by its role, not its amplitude
         st = ref_stats if c == ref_chan else measure(chans[c], n_win, cfg["line_freq"])
         if st is None:
             continue
