@@ -187,12 +187,14 @@
     "confirmations": 2,
     "rail": {
       "enabled": true,
-      "sustained_frac": 0.6
+      "sustained_frac": 0.5,
+      "immediate_frac": 0.65
     },
     "mains": {
       "enabled": true,
-      "median_frac": 0.5,
-      "residual_drop": 0.25
+      "median_frac": 0.45,
+      "immediate_frac": 0.7,
+      "residual_drop": 0.0
     }
   },
   "alerts_in_session": true,

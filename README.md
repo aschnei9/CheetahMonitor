@@ -467,69 +467,83 @@ design, which exempts it from the band -- but not from being unplugged.
   "spacing_seconds": 4.0,
   "min_probes": 8,
   "confirmations": 2,
-  "rail":  {"enabled": true, "sustained_frac": 0.60},
-  "mains": {"enabled": true, "median_frac": 0.50, "residual_drop": 0.25}
+  "rail":  {"enabled": true, "sustained_frac": 0.50, "immediate_frac": 0.65},
+  "mains": {"enabled": true, "median_frac": 0.45, "immediate_frac": 0.70,
+            "residual_drop": 0.0}
 }
 ```
 
 ### Why a fan of probes rather than a window
 
-Neither mode can be tested on one short window. Measured over 297 minutes of
-a *healthy* session on CSC43:
+Neither mode can be tested on one short window. Healthy CSC43 rails in
+bursts: across ten labelled recordings there are 3,654 brief rail events,
+mostly 0.25-10 s, and a one-minute window reaches 0.944 railed at the 99th
+percentile with nothing wrong. Any instantaneous threshold low enough to
+catch a fault fires constantly on good data.
 
-```
-rail_frac    1-minute windows   median 0.000  p90 0.585  p99 0.944
-rail_frac    5-minute rolling   median 0.137  p90 0.199   MAX 0.315
-railing episodes                252; median 5 s, p90 20 s, longest 55 s
-mains_frac   1-minute windows   median 0.003  p90 0.074  p99 0.246
-mains_frac   single probes reached 0.93 with nothing wrong
-```
-
-Any instantaneous threshold low enough to catch a fault fires constantly on
-good data. What separates a healthy excursion from a fault is **duration**:
-the healthy ones last seconds and end, a disconnect does not. So each check
-spreads 75 half-second probes across the last five minutes and judges the
-fan, and the verdict must repeat on consecutive checks before it alerts --
-ten minutes of continuous fault behind every page.
+What separates a healthy excursion from a fault is **duration**. So each
+check spreads 75 half-second probes across the last five minutes and judges
+the fan, not one window.
 
 ### The two tests
 
-**Railing.** Mean `rail_frac` across the fan at or above `sustained_frac`.
+**Railing.** Mean `rail_frac` across the fan.
 
-**Cable break.** Median `mains_frac` -- the share of variance at 60/120/180 Hz
--- at or above `median_frac`, *and* the non-mains part of the signal down
-below `residual_drop` of the channel's baseline amplitude.
+**Cable break.** Median `mains_frac` -- the share of variance at 60/120/180 Hz.
 
-That second condition is what makes the test mean "broken" rather than
-"noisy". A bad ground lays hum **on top of** intact physiology: the mains
-share goes to 0.98 while the signal underneath is untouched. A snapped lead
-leaves the input floating, so the physiology is **gone** and only hum
-remains. Mains share alone cannot tell those apart; the residual can. Both
-numbers appear in the alert text so a false alarm can be read back rather
-than guessed at.
+Each has two bars. A reading far past anything healthy (`immediate_frac`)
+alerts on the first fan; a reading merely past `sustained_frac` waits for the
+next check to agree. The fast path is what catches faults shorter than two
+check cycles; the slow path keeps the lower bar honest.
 
-### Measured margins
+The alert text carries the **residual** -- the non-mains part of the signal,
+as a percentage of the channel's baseline. That is what tells a snapped lead
+from a bad ground: both can put most of the variance into mains, but a break
+leaves 11-63% of baseline behind where a ground problem leaves ~100%.
 
-Against the healthy session above, scored the way the detector actually
-scores -- the value both members of a consecutive pair must exceed:
+### Validation against labelled faults
 
-| | worst healthy | threshold | margin |
-|---|---|---|---|
-| rail mean | 0.317 | 0.60 | 1.9x |
-| mains median | 0.242 | 0.50 | 2.1x |
-| residual (worst mains fans) | 61% of baseline | 25% | 2.4x |
+Scored against ten bucket recordings with cable faults located by hand and
+confirmed on video.
+Four sessions carry sustained faults, six are clean; roughly 26 hours total.
 
-59 of 59 five-minute fans clean. Against synthetic faults, all five cases
-land correctly: railed and snapped-lead fire; ordinary bursty signal, a bad
-ground at 98% mains, and mains at a third of variance all stay quiet.
+| | result |
+|---|---|
+| False alarms | **0 of 310 clean five-minute fans** |
+| Labelled events caught | 5 of 7 |
+| Detection latency | 0.3, 4.2, 6.0, 8.0, 10.4, 11.9 min |
+| In-fault fans flagged | 95 of 101 |
 
-> **A bug this found.** A Goertzel reads one DFT bin, and that bin only sits
-> exactly on 60 Hz when the window spans a whole number of mains cycles. A
-> 31-record probe is 15872 samples, putting the bin at 60.48 Hz, and
-> scalloping loss threw away 17% of the power -- a pure 60 Hz sine measured
-> as 0.83 of the variance. `signalstats` now truncates to whole cycles before
-> transforming. Production windows are 2 s = 64000 samples, already an exact
-> multiple, so existing `line_ratio` baselines and thresholds are unaffected.
+Separation on the clean data:
+
+| | worst clean single fan | worst consecutive clean pair | sustained | immediate |
+|---|---|---|---|---|
+| rail mean | 0.479 | 0.395 | 0.50 | 0.65 |
+| mains median | 0.305 | 0.300 | 0.45 | 0.70 |
+
+The two misses are both in one session: a 372 s fault that is 56% railed,
+and a 98 s one. Healthy CSC43 reaches 42-48% railed, so a 56% fault is
+genuinely close to the noise -- catching it needs the immediate bar at 0.55,
+which is only 1.3x the worst clean fan. A 98 s fault is below what a
+five-minute occupancy test can see at all. Both are deliberate: with false
+alarms at zero the temptation is to push the bars down, but these two faults
+are the ones that would cost that.
+
+> **Two things the labelled data corrected.**
+>
+> The mains test originally required the residual to fall below 25% of
+> baseline, on the reasoning that a snapped lead means the physiology is
+> gone. Real floating inputs sit at 37-63% of baseline, so that gate
+> suppressed **every** genuine detection -- including two confirmed
+> floating-input episodes reading 0.99 mains. The gate is off by default
+> (`residual_drop: 0`) and the residual is reported instead of tested.
+>
+> Separately, a Goertzel reads one DFT bin, and that bin only sits on 60 Hz
+> when the window spans a whole number of mains cycles. A 15872-sample probe
+> put it at 60.48 Hz and scalloping loss lost 17% of the power, reading a
+> pure sine as 0.83 of the variance. `signalstats` now truncates to whole
+> cycles. Production `line_ratio` windows are 2 s = 64000 samples, already an
+> exact multiple, so stored baselines are unaffected.
 
 ## Why it stays quiet
 
