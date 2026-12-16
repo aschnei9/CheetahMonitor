@@ -1,7 +1,11 @@
 {
   "data_root": "D:\\CheetahData",
   "session": "auto",
-  "channels": "auto",
+  "channels": [
+    "CSC38",
+    "CSC43",
+    "CSC39"
+  ],
   "exclude_channels": [],
   "check_interval_minutes": 5,
   "renotify_minutes": 60,
@@ -173,5 +177,5 @@
   },
   "alerts_in_session": true,
   "min_baseline_uv": 10.0,
-  "_channels_note": "'auto' watches every channel that is recording. A list restricts monitoring to those channels. Channels below min_baseline_uv are watched for stalls but never amplitude-judged, since a ratio on a noise channel is meaningless."
+  "_channels_note": "List the channels that actually carry data. Cheetah writes a file for every enabled channel whether or not anything is connected to it, so 'is this file growing' is NOT a test for 'is this channel real' - monitoring everything that is written produces alerts about unconnected inputs. 'auto' watches every recording channel and is only right when they are all real."
 }
