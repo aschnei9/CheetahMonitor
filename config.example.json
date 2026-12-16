@@ -113,7 +113,12 @@
     "dest_root": "",
     "after_stall_minutes": 15,
     "verify": true,
-    "min_free_gb": 20
+    "min_free_gb": 20,
+    "channels": "all",
+    "include_paths": [
+      "ConfigurationLog"
+    ],
+    "_channels_note": "Channels to archive long-term. 'all' copies every channel. A list copies only those .ncs files, which is what the existing eeg_data archive holds."
   },
   "plot": {
     "enabled": true,

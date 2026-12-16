@@ -173,8 +173,11 @@ def maybe_archive(cfg, state, session, sname, reason, lines, notices, problems):
         arc["started_epoch"] = time.time()
     lines.append("archive: %s (%s) -> %s" % (sname, reason, os.path.basename(dst)))
 
+    chans_wanted = acfg.get("channels")
+    includes = acfg.get("include_paths", ["ConfigurationLog"])
     res = archive.copy_session(session, dst, log=log,
-                               min_free_gb=acfg.get("min_free_gb", 0))
+                               min_free_gb=acfg.get("min_free_gb", 0),
+                               channels=chans_wanted, include_paths=includes)
     if not res.get("ok"):
         arc["last_error"] = res.get("error")
         problems["archive:" + sname] = ("archiving %s failed: %s"
@@ -182,7 +185,7 @@ def maybe_archive(cfg, state, session, sname, reason, lines, notices, problems):
         return
 
     if acfg.get("verify", True):
-        ok, issues = archive.verify(session, dst)
+        ok, issues = archive.verify(session, dst, chans_wanted, includes)
         if not ok:
             arc["last_error"] = "; ".join(issues[:3])
             problems["archive:" + sname] = ("archive of %s did not verify: %s"

@@ -299,6 +299,21 @@ top-level-only copy would silently leave that behind.
 
 The original stays on the local disk; nothing is deleted automatically.
 
+### Which channels get archived
+
+`archive.channels` takes a list of channel names, or `"all"`. A list copies
+only those `.ncs` files; `archive.include_paths` (default
+`["ConfigurationLog"]`) adds anything else worth keeping.
+
+This exists because the long-term archive holds what later analysis reads,
+not everything the rig can write. On the rig this was built for a session is
+69 files and ~15 GB, of which the archive keeps 5 files and ~3.9 GB - the
+sync channel, the EMG channel, the stimulus channel, and the configuration
+log that records how the rig was set up.
+
+`verify` applies the same filter. Without that, every channel deliberately
+left behind is reported missing - 65 spurious problems on a 69-file session.
+
 ## Evidence attached to alerts
 
 Camera and recording faults go out as **separate alerts**, because each needs

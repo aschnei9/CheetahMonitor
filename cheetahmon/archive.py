@@ -34,13 +34,35 @@ def unique_destination(dest_root, name):
         n += 1
 
 
-def session_files(src):
-    """Every file under src, as (path relative to src, size), sorted.
+def wanted(rel, channels, include_paths):
+    """Should this file, named relative to the session, be archived?
+
+    `channels` None or "all" takes everything. Otherwise only the named
+    channels' .ncs files, plus anything under `include_paths`.
+    """
+    if not channels or channels == "all":
+        return True
+    head = rel.replace("\\", "/").split("/")[0]
+    if head in (include_paths or []):
+        return True
+    name = os.path.basename(rel)
+    stem, ext = os.path.splitext(name)
+    if ext.lower() == ".ncs":
+        return stem in channels
+    return name in (include_paths or [])
+
+
+def session_files(src, channels=None, include_paths=None):
+    """Files to archive, as (path relative to src, size), sorted.
 
     Walks subdirectories: a Cheetah session contains a ConfigurationLog folder
-    holding CheetahLastConfiguration.cfg, which records how the rig was set up.
-    A top-level-only copy would silently leave that behind - an archive that
-    looks complete but has lost the provenance of the recording.
+    holding CheetahLastConfiguration.cfg, which records how the rig was set
+    up. A top-level-only copy would silently leave that behind - an archive
+    that looks complete but has lost the provenance of the recording.
+
+    The channel filter exists because the long-term archive keeps only the
+    channels that later analysis needs, not all 64 the rig can write. Copying
+    everything would be five times the size for data nothing reads.
     """
     out = []
     for root, dirs, files in os.walk(src):
@@ -50,6 +72,8 @@ def session_files(src):
             if name.endswith(PART_SUFFIX):
                 continue
             rel = name if rel_root == "." else os.path.join(rel_root, name)
+            if not wanted(rel, channels, include_paths):
+                continue
             try:
                 out.append((rel, os.path.getsize(os.path.join(root, name))))
             except OSError:
@@ -70,7 +94,8 @@ def free_gb(path):
         return None
 
 
-def copy_session(src, dst, log=None, min_free_gb=0):
+def copy_session(src, dst, log=None, min_free_gb=0,
+                 channels=None, include_paths=None):
     """Copy every file from src to dst. Returns a result dict.
 
     Writes through a .part name and renames on completion, so an interrupted
@@ -81,7 +106,7 @@ def copy_session(src, dst, log=None, min_free_gb=0):
         if log:
             log(msg)
 
-    files = session_files(src)
+    files = session_files(src, channels, include_paths)
     total_bytes = sum(s for _n, s in files)
 
     if min_free_gb:
@@ -95,8 +120,10 @@ def copy_session(src, dst, log=None, min_free_gb=0):
                     "copied": 0, "skipped": 0, "bytes": 0}
 
     os.makedirs(dst, exist_ok=True)
-    say("archiving %d files (%.1f GB) -> %s"
-        % (len(files), total_bytes / 1e9, dst))
+    say("archiving %d files (%.1f GB)%s -> %s"
+        % (len(files), total_bytes / 1e9,
+           "" if not channels or channels == "all" else " [%s]" % ", ".join(channels),
+           dst))
 
     copied = skipped = 0
     bytes_copied = 0
@@ -127,12 +154,16 @@ def copy_session(src, dst, log=None, min_free_gb=0):
             "bytes": bytes_copied, "seconds": elapsed, "files": len(files)}
 
 
-def verify(src, dst):
-    """Compare names and sizes. Returns (ok, [problems])."""
+def verify(src, dst, channels=None, include_paths=None):
+    """Compare names and sizes. Returns (ok, [problems]).
+
+    Applies the same filter as the copy: without it every channel we chose
+    not to archive would be reported missing.
+    """
     problems = []
-    want = dict(session_files(src))
+    want = dict(session_files(src, channels, include_paths))
     try:
-        have = dict(session_files(dst))
+        have = dict(session_files(dst, channels, include_paths))
     except OSError as exc:
         return False, ["cannot read destination: %s" % exc]
 
