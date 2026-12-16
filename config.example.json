@@ -170,9 +170,13 @@
       "role": "duty_cycle",
       "enabled": true,
       "_what": "rotor motor drive; measured ~31 s cycle",
-      "period_s": 31.0,
       "window_seconds": 180,
-      "required": false
+      "required": false,
+      "driven_edge": "down",
+      "driven_seconds": 31.1,
+      "idle_seconds": 30.0,
+      "tolerance_seconds": 3.0,
+      "max_phase_seconds": 90.0
     }
   },
   "disconnect": {

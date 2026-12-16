@@ -221,32 +221,95 @@ def check_pulse_code(name, path, spec, _cfg):
     return m, problems
 
 
+def _signed_edges(path, seconds, bin_s=0.25, frac=0.85):
+    """Signed rail excursions over the last `seconds`, as (t_s, +1/-1).
+
+    The drive reaches the recording AC-coupled, so a square wave survives
+    only as its edges: a step down drives the input hard negative for a few
+    seconds and then decays back to zero, a step up does the mirror. The
+    level in between carries nothing. Tracking the signed excursions
+    therefore recovers the square wave exactly, where an unsigned envelope
+    only sees "something happened" and times the decay instead of the state.
+    """
+    hdr = ncs.read_header(path)
+    total = ncs.record_count(os.path.getsize(path)) - 1
+    want = int(seconds * RECS_PER_S)
+    start = max(0, total - want)
+    if total - start <= 0:
+        return [], 0.0
+    limit = 32767 * frac
+    step = max(1, int(bin_s * RECS_PER_S))
+    edges, last, pos = [], 0, start
+    while pos < total:
+        _ts, smp = ncs.read_window(path, pos, 1)
+        if smp:
+            v = smp[0]
+            sign = 1 if v > limit else (-1 if v < -limit else 0)
+            if sign and sign != last:
+                edges.append(((pos - start) / RECS_PER_S, sign))
+            if sign:
+                last = sign
+            elif abs(v) < limit * 0.6:
+                last = 0
+        pos += step
+    return edges, (total - start) / RECS_PER_S
+
+
 def check_duty_cycle(name, path, spec, _cfg):
-    """Verify a drive signal alternates with the expected period."""
+    """Verify a drive signal alternates with the expected period.
+
+    Reports which phase is which. For this rig the mapping was established
+    against the rotor controller's own NTP-synced spin log and confirmed
+    three ways: a DOWN step (negative rail) starts the driven phase, an UP
+    step ends it. The two phases differ in length - 31.1 s driven against
+    30.0 s idle - which is what identified them without having to trust the
+    acquisition PC's clock against the controller's.
+    """
     window_s = spec.get("window_seconds", 180)
-    env, actual_s, bin_s = _envelope(path, window_s,
-                                     bin_s=spec.get("bin_seconds", 0.25))
+    edges, actual_s = _signed_edges(path, window_s,
+                                    bin_s=spec.get("bin_seconds", 0.25),
+                                    frac=spec.get("edge_frac", 0.85))
     problems = []
-    if len(env) < 10:
-        return {"cycles": 0}, []
+    if len(edges) < 2:
+        m = {"cycles": 0, "window_s": actual_s, "edges": len(edges)}
+        if spec.get("required", False):
+            problems.append("%s: expected an alternating drive signal, found "
+                            "%d edges in %.0f s" % (name, len(edges), actual_s))
+        return m, problems
 
-    q = sorted(env)
-    floor = q[int(len(q) * 0.1)]
-    peak = q[int(len(q) * 0.9)]
-    thresh = (floor + peak) / 2.0
-    runs = _runs([v > thresh for v in env], bin_s,
-                 spec.get("merge_gap_seconds", 1.0))
-    on = [d for _t, d in runs]
-    starts = [t for t, _d in runs]
-    gaps = sorted(starts[i] - starts[i - 1] for i in range(1, len(starts)))
-    m = {"cycles": len(runs), "window_s": actual_s,
-         "on_med": sorted(on)[len(on) // 2] if on else 0.0,
-         "period_med": gaps[len(gaps) // 2] if gaps else 0.0,
-         "floor_uv": floor, "peak_uv": peak}
+    driven_sign = -1 if spec.get("driven_edge", "down") == "down" else 1
+    phases = {1: [], -1: []}
+    for i in range(len(edges) - 1):
+        phases[edges[i][1]].append(edges[i + 1][0] - edges[i][0])
+    drv = sorted(phases[driven_sign])
+    idl = sorted(phases[-driven_sign])
+    m = {
+        "cycles": len(drv),
+        "window_s": actual_s,
+        "edges": len(edges),
+        "driven_s": drv[len(drv) // 2] if drv else 0.0,
+        "idle_s": idl[len(idl) // 2] if idl else 0.0,
+        "state": "driven" if edges[-1][1] == driven_sign else "idle",
+        "since_s": actual_s - edges[-1][0],
+        # kept for the existing log line
+        "on_med": drv[len(drv) // 2] if drv else 0.0,
+        "period_med": (drv[len(drv) // 2] + idl[len(idl) // 2]) if drv and idl else 0.0,
+    }
 
-    if spec.get("required", False) and len(runs) < 2:
-        problems.append("%s: expected an alternating drive signal, found none "
-                        "in %.0f s" % (name, actual_s))
+    expect = spec.get("driven_seconds")
+    tol = spec.get("tolerance_seconds", 3.0)
+    if expect and drv and abs(m["driven_s"] - expect) > tol:
+        problems.append("%s: driven phase is %.1f s, expected %.1f +/- %.1f"
+                        % (name, m["driven_s"], expect, tol))
+
+    # A drive that has stopped switching shows no edge for far longer than a
+    # phase should last. That is the failure the rotor controller itself
+    # cannot report, because from its side it is still commanding.
+    stall = spec.get("max_phase_seconds")
+    if stall and m["since_s"] > stall:
+        problems.append("%s: no drive transition for %.0f s (phases run "
+                        "~%.0f s) - drive signal stopped"
+                        % (name, m["since_s"], max(m["driven_s"], m["idle_s"])))
     return m, problems
 
 

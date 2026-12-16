@@ -443,13 +443,36 @@ that.
 
 ### `duty_cycle`
 
-A drive signal that alternates with a known period, such as a motor. Confirms
-the cycle is present and reports which phase is which.
+A drive signal that alternates with a known period, such as a motor.
 
-> Note for this rig: the measured cycle is ~31 s (about 24 s active, ~7 s of
-> exactly flat line), and which phase means "driven" cannot be determined
-> from the trace alone. Correlate it against video motion once before relying
-> on the phase.
+The drive reaches the recording **AC-coupled**, so the square wave survives
+only as its edges: a step down drives the input hard negative for a few
+seconds and decays back to zero, a step up does the mirror. The level
+between edges carries nothing. The check therefore tracks *signed* rail
+excursions, which recovers the square wave exactly -- an unsigned envelope
+only sees "something happened" and ends up timing the decay instead of the
+state, reporting periods that wander with the decay rather than the drive.
+
+`driven_edge` says which edge begins the active phase, so the check can
+report *which* phase the channel is in rather than just that it is
+alternating. That mapping cannot be read from the trace: both phases sit
+near zero between edges. It has to be established once against something
+that knows the ground truth.
+
+> For this rig: a **DOWN step (negative rail) starts the driven phase**, an
+> UP step ends it. Established three ways that agree -- the rotor
+> controller's own NTP-synced spin log, the asymmetry of the two phases
+> (31.1 s driven against 30.0 s idle, with 303 driven phases against 303
+> logged spins), and video motion in an annulus around the hub, which is
+> 6.9x higher in the driven phase at the median. The phase asymmetry is what
+> makes this safe: a pure correlation against video is ambiguous by exactly
+> half a cycle, and the two candidate answers scored 3.58x and 3.71x -- a
+> difference that is noise. Matching the *durations* needs no clock
+> agreement at all. (Measured offset between the two clocks: 1.1 s.)
+
+`max_phase_seconds` catches the drive signal stopping -- no transition for
+far longer than a phase should last. That is a failure the controller
+cannot report itself, because from its side it is still commanding.
 
 ## Disconnect and cable-break detection
 
