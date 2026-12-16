@@ -241,7 +241,26 @@ fire every time the animal finally moves. Three things make this robust:
    bedding is rearranged — measured 5.7 after an hour and 14.7 after ninety
    minutes on a healthy rig — so testing abrupt change against the reference
    would drift into a false alarm.
-4. **A bump must be seen twice before it alerts.** The shift estimate itself
+4. **The arena floor is excluded from the comparison.** Everything that
+   legitimately changes lives inside the arena - bedding, the animal, the
+   rotor, and the floor progressively exposed as bedding gets pushed aside.
+   A slowly spreading patch of bare floor drags the alignment estimate with
+   it: measured, the estimate wandered from (-1,-1) to (-6,+5) over an hour
+   and raised repeated false alarms, while the camera had moved once. With
+   the arena excluded the same chunks read (+0,+1) with a margin of 0.07-0.13.
+
+   The arena is fitted from where the reference chunk showed motion, so it
+   needs no hand-measured geometry and follows the cage if it is moved.
+   Alignment then uses wall *and* rim together: edges alone leave too few
+   pixels once the arena goes (79 on this rig), and the wall, though low in
+   contrast, is large and only moves when the camera does.
+
+   Note that `bump_margin` scales with the mask. On the lower-contrast wall
+   the margins are ~3x smaller than on edges, so the threshold was
+   recalibrated from 5.0 to 0.8 against injected shifts; both masks recover
+   an applied shift exactly, only the margin scale differs.
+
+5. **A bump must be seen twice before it alerts.** The shift estimate itself
    wanders by a pixel or three late in a long session once enough masked
    bedding has moved — measured (0,−1) at 90 minutes and (−3,+3) at 135
    minutes on a camera that had not moved. A real bump holds its new position

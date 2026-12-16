@@ -108,6 +108,35 @@ def gradient(img, w, h):
     return bytes(g)
 
 
+def find_arena(tsd, w, h, cfg):
+    """Locate the arena floor: the region where things legitimately change.
+
+    Everything that moves on its own lives inside the arena - bedding, the
+    animal, the rotor, and the floor progressively exposed as bedding is
+    pushed aside. None of it says anything about whether the camera moved,
+    and a slowly spreading patch of bare floor drags the alignment estimate
+    with it. Excluding the arena leaves the wall and rim, which only move if
+    the camera does.
+
+    Fitted from where the reference chunk showed motion, so it needs no
+    hand-measured geometry and follows the cage if it is repositioned.
+    Returns (cx, cy, radius) or None.
+    """
+    vcfg = cfg["camera"]["video"]
+    if not vcfg.get("exclude_arena", True):
+        return None
+    order = sorted(tsd)
+    cut = order[int(len(order) * vcfg.get("arena_motion_percentile", 0.70))]
+    pts = [(i % w, i // w) for i in range(w * h) if tsd[i] > cut]
+    if len(pts) < vcfg.get("arena_min_pixels", 200):
+        return None
+    cx = sum(p[0] for p in pts) / float(len(pts))
+    cy = sum(p[1] for p in pts) / float(len(pts))
+    d = sorted(((p[0] - cx) ** 2 + (p[1] - cy) ** 2) ** 0.5 for p in pts)
+    r = d[int(len(d) * vcfg.get("arena_radius_quantile", 0.90))]
+    return cx, cy, r * vcfg.get("arena_margin", 1.0)
+
+
 def build_wall_mask(img, tsd, w, h, cfg):
     """Pixels worth watching, derived from the reference chunk then frozen.
 
@@ -204,6 +233,17 @@ def build_wall_mask(img, tsd, w, h, cfg):
             eroded[y * w] = 0
         if eroded[y * w + w - 1] == 1:
             eroded[y * w + w - 1] = 0
+
+    # Drop everything inside the arena, whichever class it landed in.
+    arena = find_arena(tsd, w, h, cfg)
+    if arena:
+        cx, cy, r = arena
+        r2 = r * r
+        for i in range(w * h):
+            dx = (i % w) - cx
+            dy = (i // w) - cy
+            if dx * dx + dy * dy <= r2:
+                eroded[i] = 0
     return bytes(eroded)
 
 

@@ -983,7 +983,11 @@ def check_camera(cfg, state, quiet=False):
             if ref and ref.get("stem") != stem:
                 rstatic = _unb64(ref["static"])
                 mask = _unb64(ref["mask"])
-                edge_w = bytes(1 if m == 2 else 0 for m in mask)
+                # Align on everything left after the arena is removed - wall
+                # and rim together. Edges alone leave too few pixels once the
+                # arena goes (79 on this rig), and the wall, though low in
+                # contrast, is large and never moves unless the camera does.
+                edge_w = bytes(1 if m else 0 for m in mask)
                 dx, dy, sad_best, sad_zero = videocheck.best_shift(
                     rstatic, static, w, h, cfg["camera"]["video"]["max_shift_px"],
                     weight=edge_w)
