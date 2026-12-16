@@ -27,6 +27,8 @@ only for the camera image checks, and is located at runtime.
 | Saturation | Channel pins at the ADC rail when it previously did not |
 | Line noise | 60 Hz content rises well above baseline — the classic floating-electrode signature |
 | Timing gaps | More than `max_big_gaps` oversized inter-record gaps |
+| Disconnect (railing) | A named channel sits at the ADC rail for most of the last five minutes |
+| Cable break (mains) | A named channel's variance becomes mostly 60 Hz *and* its signal collapses |
 
 ### Camera
 
@@ -449,6 +451,86 @@ the cycle is present and reports which phase is which.
 > from the trace alone. Correlate it against video motion once before relying
 > on the phase.
 
+## Disconnect and cable-break detection
+
+Two failure modes get their own test, separate from the amplitude band,
+because they have specific electrical signatures and because they must be
+caught on channels the amplitude test cannot judge. CSC43 is episodic by
+design, which exempts it from the band -- but not from being unplugged.
+
+```json
+"disconnect": {
+  "enabled": true,
+  "channels": ["CSC43"],
+  "span_minutes": 5.0,
+  "probe_seconds": 0.5,
+  "spacing_seconds": 4.0,
+  "min_probes": 8,
+  "confirmations": 2,
+  "rail":  {"enabled": true, "sustained_frac": 0.60},
+  "mains": {"enabled": true, "median_frac": 0.50, "residual_drop": 0.25}
+}
+```
+
+### Why a fan of probes rather than a window
+
+Neither mode can be tested on one short window. Measured over 297 minutes of
+a *healthy* session on CSC43:
+
+```
+rail_frac    1-minute windows   median 0.000  p90 0.585  p99 0.944
+rail_frac    5-minute rolling   median 0.137  p90 0.199   MAX 0.315
+railing episodes                252; median 5 s, p90 20 s, longest 55 s
+mains_frac   1-minute windows   median 0.003  p90 0.074  p99 0.246
+mains_frac   single probes reached 0.93 with nothing wrong
+```
+
+Any instantaneous threshold low enough to catch a fault fires constantly on
+good data. What separates a healthy excursion from a fault is **duration**:
+the healthy ones last seconds and end, a disconnect does not. So each check
+spreads 75 half-second probes across the last five minutes and judges the
+fan, and the verdict must repeat on consecutive checks before it alerts --
+ten minutes of continuous fault behind every page.
+
+### The two tests
+
+**Railing.** Mean `rail_frac` across the fan at or above `sustained_frac`.
+
+**Cable break.** Median `mains_frac` -- the share of variance at 60/120/180 Hz
+-- at or above `median_frac`, *and* the non-mains part of the signal down
+below `residual_drop` of the channel's baseline amplitude.
+
+That second condition is what makes the test mean "broken" rather than
+"noisy". A bad ground lays hum **on top of** intact physiology: the mains
+share goes to 0.98 while the signal underneath is untouched. A snapped lead
+leaves the input floating, so the physiology is **gone** and only hum
+remains. Mains share alone cannot tell those apart; the residual can. Both
+numbers appear in the alert text so a false alarm can be read back rather
+than guessed at.
+
+### Measured margins
+
+Against the healthy session above, scored the way the detector actually
+scores -- the value both members of a consecutive pair must exceed:
+
+| | worst healthy | threshold | margin |
+|---|---|---|---|
+| rail mean | 0.317 | 0.60 | 1.9x |
+| mains median | 0.242 | 0.50 | 2.1x |
+| residual (worst mains fans) | 61% of baseline | 25% | 2.4x |
+
+59 of 59 five-minute fans clean. Against synthetic faults, all five cases
+land correctly: railed and snapped-lead fire; ordinary bursty signal, a bad
+ground at 98% mains, and mains at a third of variance all stay quiet.
+
+> **A bug this found.** A Goertzel reads one DFT bin, and that bin only sits
+> exactly on 60 Hz when the window spans a whole number of mains cycles. A
+> 31-record probe is 15872 samples, putting the bin at 60.48 Hz, and
+> scalloping loss threw away 17% of the power -- a pure 60 Hz sine measured
+> as 0.83 of the variance. `signalstats` now truncates to whole cycles before
+> transforming. Production windows are 2 s = 64000 samples, already an exact
+> multiple, so existing `line_ratio` baselines and thresholds are unaffected.
+
 ## Why it stays quiet
 
 Two days of live running produced 23 alerts, nearly all false. What each one
@@ -527,6 +609,7 @@ cheetahmon/
   core.py          check logic and alert state machine
   ncs.py           Neuralynx .ncs reader
   signalstats.py   amplitude, saturation, line noise, timing
+  disconnect.py    railing and cable-break detection
   camera.py        chunk discovery and sync-timestamp QC
   videocheck.py    static-scene analysis
   notify.py        Pushover and SMTP delivery

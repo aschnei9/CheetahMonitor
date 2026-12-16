@@ -175,6 +175,26 @@
       "required": false
     }
   },
+  "disconnect": {
+    "enabled": true,
+    "channels": [
+      "CSC43"
+    ],
+    "span_minutes": 5.0,
+    "probe_seconds": 0.5,
+    "spacing_seconds": 4.0,
+    "min_probes": 8,
+    "confirmations": 2,
+    "rail": {
+      "enabled": true,
+      "sustained_frac": 0.6
+    },
+    "mains": {
+      "enabled": true,
+      "median_frac": 0.5,
+      "residual_drop": 0.25
+    }
+  },
   "alerts_in_session": true,
   "min_baseline_uv": 10.0,
   "_channels_note": "List the channels that actually carry data. Cheetah writes a file for every enabled channel whether or not anything is connected to it, so 'is this file growing' is NOT a test for 'is this channel real' - monitoring everything that is written produces alerts about unconnected inputs. 'auto' watches every recording channel and is only right when they are all real."

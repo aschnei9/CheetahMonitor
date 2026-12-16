@@ -8,7 +8,8 @@ import json
 import os
 import time
 
-from . import archive, camera, ncs, notify, paths, plot, roles, signalstats, videocheck
+from . import (archive, camera, disconnect, ncs, notify, paths, plot, roles,
+               signalstats, videocheck)
 
 # Set by configure() before any check runs; the runtime files sit beside
 # whichever config.json was chosen, so one checkout can serve several rigs.
@@ -648,6 +649,26 @@ def evaluate(cfg, state, quiet=False):
                 lines.append("  %s [%s] %d cycles, on %.1f s, period %.1f s"
                              % (c, spec["role"], rm.get("cycles", 0),
                                 rm.get("on_med", 0), rm.get("period_med", 0)))
+
+    # --- disconnect / cable break -----------------------------------------
+    # Separate from the amplitude band above, and deliberately so. The
+    # amplitude test asks "is this channel the size it used to be"; these ask
+    # for two specific electrical signatures over a five-minute occupancy.
+    # They apply to channels that are amplitude-exempt too - CSC43 is episodic
+    # by design, which excuses it from the band but not from being unplugged.
+    dcfg = cfg.get("disconnect") or {}
+    if dcfg.get("enabled"):
+        dstate = sess_state.setdefault("disconnect", {})
+        for c in sorted(set(dcfg.get("channels") or []) & set(chans)):
+            try:
+                _summary, dprobs, note = disconnect.check(
+                    c, chans[c], cfg, baselines.get(c), dstate)
+            except (OSError, ValueError) as exc:
+                lines.append("  %s disconnect check failed: %s" % (c, exc))
+                continue
+            problems.update(dprobs)
+            if not quiet:
+                lines.append("  " + note)
 
     # --- per-channel comparison -------------------------------------------
     exempt = set(cfg.get("amplitude_exempt", []))
