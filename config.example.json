@@ -74,7 +74,9 @@
       "contrast_lo": 0.55,
       "contrast_hi": 1.8,
       "scene_sad_ref_max": 8.0,
-      "bump_repeat_tolerance_px": 1
+      "bump_repeat_tolerance_px": 1,
+      "restart_gap_s": 600,
+      "report_restart": false
     },
     "video": {
       "enabled": true,
@@ -117,5 +119,15 @@
     "enabled": true,
     "span_minutes": 60,
     "points": 90
-  }
+  },
+  "session_grace_minutes": 5,
+  "character": {
+    "minutes": 20,
+    "spacing_seconds": 5,
+    "probe_seconds": 0.5,
+    "silent_fraction": 0.05,
+    "episodic_spread": 20.0,
+    "min_transitions": 4
+  },
+  "amplitude_confirmations": 2
 }

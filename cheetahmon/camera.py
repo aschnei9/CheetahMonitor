@@ -147,8 +147,13 @@ def read_sync(path):
     return fi, gf, bt, wt
 
 
-def qc_sync(path, cfg):
-    """Quality-check one sync CSV. Returns (metrics, [problem strings])."""
+def qc_sync(path, cfg, final=False):
+    """Quality-check one sync CSV. Returns (metrics, [problem strings]).
+
+    `final` marks the last chunk of a camera run - the one that was cut short
+    when recording stopped. A short final chunk is how stopping looks, not a
+    fault, so its length checks are skipped.
+    """
     th = cfg["camera"]["thresholds"]
     problems = []
     fi, gf, bt, wt = read_sync(path)
@@ -185,13 +190,16 @@ def qc_sync(path, cfg):
     }
 
     name = os.path.basename(path).replace("_sync_timestamp.csv", "")
-    if n < th["min_frames"]:
-        problems.append("%s only %d frames (expect >=%d)" % (name, n, th["min_frames"]))
-    if n > th["max_frames"]:
-        problems.append("%s %d frames (expect <=%d)" % (name, n, th["max_frames"]))
-    if not (th["min_duration_s"] <= dur <= th["max_duration_s"]):
-        problems.append("%s duration %.1fs outside %g-%gs"
-                        % (name, dur, th["min_duration_s"], th["max_duration_s"]))
+    # Length checks do not apply to the chunk that was truncated by stopping.
+    if not final:
+        if n < th["min_frames"]:
+            problems.append("%s only %d frames (expect >=%d)"
+                            % (name, n, th["min_frames"]))
+        if n > th["max_frames"]:
+            problems.append("%s %d frames (expect <=%d)" % (name, n, th["max_frames"]))
+        if not (th["min_duration_s"] <= dur <= th["max_duration_s"]):
+            problems.append("%s duration %.1fs outside %g-%gs"
+                            % (name, dur, th["min_duration_s"], th["max_duration_s"]))
     if abs(fps - th["expected_fps"]) > th["fps_tolerance"]:
         problems.append("%s %.2f fps (expect %.2f+-%.2f)"
                         % (name, fps, th["expected_fps"], th["fps_tolerance"]))
@@ -219,12 +227,22 @@ def qc_continuity(prev_metrics, cur_metrics, cur_name, cfg):
     b = cur_metrics.get("frame_global_first")
     if a is None or b is None:
         return problems
+    gap = cur_metrics.get("wall_start", 0) - prev_metrics.get("wall_end", 0)
+
+    # A long gap means the camera stopped and started again - overnight, or
+    # between experiments. Its frame counter resets, so frame_global will
+    # "go backwards" and the gap will be enormous. Neither is lost data, and
+    # reporting them as faults is how a watchdog teaches people to ignore it.
+    restart_s = th.get("restart_gap_s", 600)
+    if gap > restart_s:
+        return ["%s: camera restarted after a %.0f min gap (not an error)"
+                % (cur_name, gap / 60.0)] if th.get("report_restart") else []
+
     missing = b - a - 1
     if missing > th["max_missing_between_chunks"]:
         problems.append("%s: %d frames lost at chunk boundary" % (cur_name, missing))
     elif missing < 0:
         problems.append("%s: frame_global went backwards at chunk boundary" % cur_name)
-    gap = cur_metrics.get("wall_start", 0) - prev_metrics.get("wall_end", 0)
     if gap > th["max_rollover_gap_s"]:
         problems.append("%s: %.2fs gap between chunks" % (cur_name, gap))
     return problems

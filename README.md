@@ -340,6 +340,48 @@ Both are rendered with no plotting library: a raw RGB buffer handed to ffmpeg
 for PNG encoding and text. Rendering costs ~0.1 s; the amplitude profile
 behind it ~0.3 s for 12 channels over an hour.
 
+## Why it stays quiet
+
+Two days of live running produced 23 alerts, nearly all false. What each one
+taught is encoded below; these are the rules that keep the alerts worth
+reading.
+
+**A fault must persist.** Amplitude deviations are confirmed over
+`amplitude_confirmations` (2) consecutive checks before alerting, and a camera
+bump over two sightings at the same displacement. One channel honestly peaks
+near twice its median a few times an hour - against a fixed ceiling that is a
+guaranteed false alarm, and no threshold fixes it, because the distinguishing
+feature is duration rather than size.
+
+**Channels driven in bursts are detected, not configured.** A channel that
+alternates between silent and active cannot be judged against a single
+baseline. The character window (`character.minutes`, 20) measures how often a
+channel falls silent, how far its range spreads, and - crucially - how many
+times it crosses between the two. Repeated crossings mean bursting; one
+crossing means it died. Without the crossing count, a channel that failed
+during the window would be classified "episodic" and silently excused.
+
+Sample this window by *spacing*, not by point count. One channel here
+alternates on a ~30 s cycle; sampling every 30 s aliased 74 real transitions
+down to 2 and classified a bursting channel as steady.
+
+**The character window must not widen the alert band.** Widening to the
+extremes seen there swallows any fault that occurred during it - measured, a
+dead channel, a drop to 14% and a rise to 1639% all fell inside the widened
+band and stopped alerting. Persistence handles honest excursions instead.
+
+**Normal events are not faults.** A camera gap over `restart_gap_s` is a
+restart, not lost frames - its frame counter resets and the gap is enormous,
+and reporting both is how a watchdog teaches people to ignore it. The chunk
+before such a gap is short because recording stopped, so its length checks
+are skipped. And a session seconds old has no data yet, so nothing is
+reported until `session_grace_minutes` has passed.
+
+**The camera reference waits for its own session.** If the camera has
+produced nothing since the recording started, no reference is set. Falling
+back to an older chunk measures today against yesterday's cage - which
+happened, and quietly skewed every camera check for a morning.
+
 ## Alert behaviour
 
 A new problem alerts immediately. One that persists repeats only every

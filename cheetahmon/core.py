@@ -312,6 +312,7 @@ def build_baseline(path, cfg):
     settle = onset + settle
     if total < settle + span:
         return None
+    character = channel_character(path, cfg, onset, total, fs, abv)
 
     step = max(chunk, (span - chunk) // max(1, n_chunks - 1)) if n_chunks > 1 else chunk
     sds, means, lines, rails = [], [], [], []
@@ -348,6 +349,7 @@ def build_baseline(path, cfg):
         "line_ratio": median(lines),
         "rail_frac": avg(rails),
         "lsb_uv": lsb,
+        "character": character,
         "chunks": len(sds),
         "onset_record": onset,
         "onset_seconds": onset * RECORD_PERIOD_US / 1e6,
@@ -355,6 +357,87 @@ def build_baseline(path, cfg):
         # It is still watched for change, but a later rise is read as a late
         # start rather than a fault.
         "idle": (med / lsb) < cfg["thresholds"]["idle_sd_adu"] and onset == 0,
+    }
+
+
+def channel_character(path, cfg, onset, total, fs, abv):
+    """How this channel normally behaves, measured over a long window.
+
+    A five-minute baseline says what a channel looked like at the start; it
+    does not say what is *normal* for it. Two failures came from that gap:
+
+      * CSC39 sat flat all one session and spent a fifth of the next session
+        at zero by design - the five-minute baseline caught one phase and the
+        other phase read as a dead channel;
+      * CSC37 peaks at about twice its median a few times an hour, which is
+        exactly where a fixed 2.0x ceiling sits.
+
+    So scan up to `character_minutes` from onset, coarsely, and record the
+    range the channel actually occupies plus how often it falls silent.
+    """
+    ccfg = cfg.get("character") or {}
+    minutes = ccfg.get("minutes", 30)
+    recs_per_s = 1e6 / RECORD_PERIOD_US
+    probe = max(1, int(ccfg.get("probe_seconds", 0.5) * recs_per_s))
+    span = int(minutes * 60 * recs_per_s)
+    limit = min(total, onset + span)
+    # Spacing, not a point count. CSC39 alternates on a ~30 s cycle, and
+    # sampling every 30 s aliased 74 real transitions down to 2 - enough to
+    # classify a bursting channel as steady and alert on it as dead. Sample
+    # several times per cycle instead.
+    spacing = max(1, int(ccfg.get("spacing_seconds", 5) * recs_per_s))
+    usable = limit - onset - probe
+    if usable <= 0:
+        return None
+    step = max(probe, spacing)
+
+    lsb = abv * 1e6
+    vals = []
+    pos = onset
+    while pos + probe <= limit:
+        _ts, s = ncs.read_window(path, pos, probe)
+        st = signalstats.describe(s, fs, abv, cfg["line_freq"])
+        if st:
+            vals.append(st["sd_uv"])
+        pos += step
+    if len(vals) < 5:
+        return None
+
+    seq = list(vals)        # time order, for counting transitions
+    vals.sort()
+    med = vals[len(vals) // 2]
+    dead_uv = cfg["thresholds"]["dead_sd_adu"] * lsb
+    silent = sum(1 for v in vals if v <= max(dead_uv, med * 0.05))
+    p05 = vals[int(len(vals) * 0.05)]
+    p95 = vals[min(len(vals) - 1, int(len(vals) * 0.95))]
+
+    # Episodic: either it goes silent a meaningful fraction of the time, or
+    # its own spread covers orders of magnitude. Amplitude cannot be judged
+    # against a single number for such a channel, so stop trying.
+    silent_frac = silent / float(len(vals))
+    spread = (p95 / p05) if p05 > 1e-9 else 1e9
+
+    # Transitions, in time order, between silent and active. This is what
+    # separates a channel driven in bursts from one that simply died: an
+    # episodic channel crosses back and forth repeatedly, a dead one crosses
+    # once and stays down. Without this a channel that failed during the
+    # character window would be classified "episodic" and silently excused.
+    thresh = max(dead_uv, med * 0.05)
+    states = [v > thresh for v in seq]
+    transitions = sum(1 for i in range(1, len(states)) if states[i] != states[i - 1])
+    min_tr = ccfg.get("min_transitions", 4)
+
+    episodic = (transitions >= min_tr
+                and (silent_frac >= ccfg.get("silent_fraction", 0.05)
+                     or spread >= ccfg.get("episodic_spread", 20.0)))
+
+    return {
+        "median_uv": med, "min_uv": vals[0], "max_uv": vals[-1],
+        "p05_uv": p05, "p95_uv": p95,
+        "silent_fraction": silent_frac, "spread": spread,
+        "transitions": transitions,
+        "episodic": bool(episodic), "windows": len(vals),
+        "minutes": minutes,
     }
 
 
@@ -372,6 +455,13 @@ def alert_band(baseline, th):
     med = baseline["sd_uv"]
     lo = min(th["sd_low_ratio"] * med, baseline["sd_min"] / th["variability_margin"])
     hi = max(th["sd_high_ratio"] * med, baseline["sd_max"] * th["variability_margin"])
+
+    # The character window deliberately does NOT widen the band. Widening to
+    # the extremes observed there swallows any fault that happened during it -
+    # measured: a dead channel, a drop to 14% and a rise to 1639% all fell
+    # inside the widened band and stopped alerting. Brief honest excursions
+    # are handled by requiring persistence instead, which distinguishes them
+    # from a fault by duration rather than by size.
     return lo, hi
 
 
@@ -416,6 +506,17 @@ def evaluate(cfg, state, quiet=False):
     chans = active_channels(session, cfg.get("channels", "auto"),
                             cfg.get("exclude_channels", []))
     if not chans:
+        # Cheetah creates the files before it writes past the headers, so a
+        # session that started seconds ago legitimately has no data yet.
+        # Alerting on that greets every new recording with a fault.
+        started = camera.parse_stamp(sname)
+        age_min = ((dt.datetime.now() - started).total_seconds() / 60.0
+                   if started else 1e9)
+        grace = cfg.get("session_grace_minutes", 5)
+        if age_min < grace:
+            lines.append("session %s started %.1f min ago - waiting for data"
+                         % (sname, age_min))
+            return problems, lines, notices
         return {"nochannels": "session %s has no channels with data" % sname}, lines, notices
 
     recs_per_s = 1e6 / RECORD_PERIOD_US
@@ -503,11 +604,16 @@ def evaluate(cfg, state, quiet=False):
             continue
         b = baselines.get(c)
         desc = "%s sd %.1fuV" % (c, st["sd_uv"])
-        if c in exempt:
+        auto = ((baselines.get(c) or {}).get("character") or {}).get("episodic")
+        if c in exempt or auto:
             # Still covered by the write-stall and desync checks above; only
-            # its amplitude is unjudgeable (episodic stim/EMG-type trace).
+            # its amplitude is unjudgeable. Either it was listed by hand, or
+            # it was measured over the character window to spend part of its
+            # time silent / to span orders of magnitude - a channel driven in
+            # bursts, which no single baseline can describe.
             if not quiet:
-                lines.append("  %s (amplitude check exempt)" % desc)
+                lines.append("  %s (amplitude exempt%s)"
+                             % (desc, ", auto-detected" if auto and c not in exempt else ""))
             continue
         if b:
             ratio = st["sd_uv"] / b["sd_uv"] if b["sd_uv"] > 1e-9 else 0.0
@@ -530,15 +636,37 @@ def evaluate(cfg, state, quiet=False):
                              % (c, st["sd_uv"]))
                 continue
 
+            # Amplitude faults must persist. A single 2-second window outside
+            # the band is not evidence: CSC37 honestly peaks near 2x its
+            # median a few times an hour, which a fixed ceiling can only ever
+            # meet with a false alarm. A real fault is still there on the next
+            # check, so cost is one cycle of delay and the gain is not firing
+            # on every transient. Sustained is the signal; large is not.
+            pend = sess_state.setdefault("pending", {})
+            fault = None
             if sd_adu < th["dead_sd_adu"] and base_adu >= th["dead_sd_adu"] * 3:
-                problems["dead:" + c] = "%s DEAD %.2fuV (base %.1f)" % (
-                    c, st["sd_uv"], b["sd_uv"])
+                fault = ("dead", "%s DEAD %.2fuV (base %.1f)"
+                         % (c, st["sd_uv"], b["sd_uv"]))
             elif st["sd_uv"] < lo:
-                problems["drop:" + c] = "%s dropped to %.0f%% (%.1f vs %.1fuV)" % (
-                    c, ratio * 100, st["sd_uv"], b["sd_uv"])
+                fault = ("drop", "%s dropped to %.0f%% (%.1f vs %.1fuV)"
+                         % (c, ratio * 100, st["sd_uv"], b["sd_uv"]))
             elif st["sd_uv"] > hi:
-                problems["rise:" + c] = "%s rose to %.0f%% (%.1f vs %.1fuV)" % (
-                    c, ratio * 100, st["sd_uv"], b["sd_uv"])
+                fault = ("rise", "%s rose to %.0f%% (%.1f vs %.1fuV)"
+                         % (c, ratio * 100, st["sd_uv"], b["sd_uv"]))
+
+            need = cfg.get("amplitude_confirmations", 2)
+            if fault:
+                kind, text = fault
+                seen = pend.get(c, {}).get("count", 0) if pend.get(c, {}).get("kind") == kind else 0
+                seen += 1
+                pend[c] = {"kind": kind, "count": seen}
+                if seen >= need:
+                    problems["%s:%s" % (kind, c)] = text
+                elif not quiet:
+                    lines.append("  %s %s seen %d/%d - waiting to confirm"
+                                 % (c, kind, seen, need))
+            else:
+                pend.pop(c, None)
 
             if st["rail_frac"] > th["rail_frac_max"] > b["rail_frac"]:
                 problems["rail:" + c] = "%s saturating %.1f%% of samples" % (
@@ -646,6 +774,12 @@ def check_camera(cfg, state, quiet=False):
     # paging about that would mean an alert at the end of every normal
     # session - which trains people to ignore the alerts that matter.
     expect_live = recording_active or not ccfg.get("require_active_session", True)
+    # The camera does not necessarily start the instant the recording does.
+    sess_started = camera.parse_stamp(sess_name) if sess_name else None
+    if expect_live and sess_started:
+        age_min = (dt.datetime.now() - sess_started).total_seconds() / 60.0
+        if age_min < cfg.get("session_grace_minutes", 5) + th["max_chunk_age_min"]:
+            expect_live = False
     newest = chunks[-1]
     prev_newest = cstate.get("newest_stem")
     now = time.time()
@@ -689,13 +823,22 @@ def check_camera(cfg, state, quiet=False):
     ref_choice = ccfg.get("reference_chunk", "session_start")
     ref_target = None
     if ref_choice == "session_start":
-        sess = find_session(cfg["data_root"], cfg.get("session"))
-        sess_start = camera.parse_stamp(os.path.basename(sess)) if sess else None
+        sess_start = camera.parse_stamp(sess_name) if sess_name else None
         if sess_start:
             later = [c for c in finished if c["started"] and c["started"] >= sess_start]
             ref_target = later[0] if later else None
+        if ref_target is None and not cstate.get("reference"):
+            # The camera has produced nothing since this recording started, so
+            # there is no scene from this session to compare against yet. Wait
+            # for one. Falling back to an older chunk would silently measure
+            # today against yesterday's cage - which is exactly what happened
+            # before this guard existed.
+            lines.append("camera: no chunk yet from this session - "
+                         "deferring the reference scene")
+            cstate["last_checked_stem"] = None
+            return problems, lines
         if ref_target is None:
-            ref_target = finished[0]
+            ref_target = finished[-1]
     elif ref_choice in ("current", "first"):
         ref_target = finished[0] if ref_choice == "first" else finished[-1]
     else:
@@ -709,7 +852,18 @@ def check_camera(cfg, state, quiet=False):
         return problems, lines
 
     # --- sync timestamp QC ------------------------------------------------
-    metrics, probs = camera.qc_sync(target["sync"], cfg)
+    # Was this chunk the last of a run? If the next chunk starts long after
+    # this one, the camera stopped here and this chunk is short by nature.
+    idx = chunks.index(target) if target in chunks else -1
+    nxt = chunks[idx + 1] if 0 <= idx < len(chunks) - 1 else None
+    is_final = False
+    if nxt and target.get("started") and nxt.get("started"):
+        gap_s = (nxt["started"] - target["started"]).total_seconds()
+        is_final = gap_s > th.get("restart_gap_s", 600)
+    metrics, probs = camera.qc_sync(target["sync"], cfg, final=is_final)
+    if is_final:
+        lines.append("camera: %s was the last chunk before a stop - "
+                     "length checks skipped" % stem[-19:])
     for i, p in enumerate(probs):
         problems["cam_sync%d:%s" % (i, stem)] = p
     lines.append("camera: %s %d frames %.2f fps dropped=%d drift=%.0fms"
@@ -1058,7 +1212,11 @@ def run_once(cfg, state, send=True, quiet=False):
                 % (subject, " +image" if shot else "", body.replace("\n", " | ")))
             continue
         ok, detail = notify.send(cfg["notify"], subject, body, attachment=shot)
-        log(("sent: " if ok else "SEND FAILED: ") + detail)
+        # Record what was sent, not just where. Without the subject the log
+        # cannot answer "what did it alert about yesterday" without guessing
+        # from neighbouring lines.
+        log("%s[%s]%s %s" % ("sent: " if ok else "SEND FAILED: ", subject,
+                             " +image" if shot else "", detail))
         if not ok:
             state["last_send_error"] = detail
     save_json(STATE_PATH, state)
