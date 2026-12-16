@@ -116,7 +116,9 @@
     "min_free_gb": 20,
     "channels": "all",
     "include_paths": [
-      "ConfigurationLog"
+      "ConfigurationLog",
+      "cheetahmon_alerts.log",
+      "notes.md"
     ],
     "_channels_note": "Channels to archive long-term. 'all' copies every channel. A list copies only those .ncs files, which is what the existing eeg_data archive holds."
   },
@@ -159,5 +161,6 @@
       "window_seconds": 180,
       "required": false
     }
-  }
+  },
+  "alerts_in_session": true
 }

@@ -140,6 +140,31 @@ def session_is_closed(session_path):
     return ncs.is_closed_cleanly(fallback) if fallback else False
 
 
+SESSION_ALERT_LOG = "cheetahmon_alerts.log"
+
+
+def log_to_session(cfg, text):
+    """Append an alert to a log inside the recording's own folder.
+
+    Alerts belong with the data they describe. monitor.log is per-machine and
+    gets rotated, reset and left behind; a session's own folder travels to the
+    archive, so whoever analyses the recording later can see what the watchdog
+    saw at the time without having to find this machine.
+    """
+    if not cfg.get("alerts_in_session", True):
+        return
+    try:
+        session = find_session(cfg["data_root"], cfg.get("session"))
+        if not session or not os.path.isdir(session):
+            return
+        line = "%s  %s\n" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text)
+        with open(os.path.join(session, SESSION_ALERT_LOG), "a",
+                  encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass        # never let logging break a check
+
+
 def maybe_archive(cfg, state, session, sname, reason, lines, notices, problems):
     """Copy a finished session to long-term storage, once.
 
@@ -1241,6 +1266,7 @@ def run_once(cfg, state, send=True, quiet=False):
             log("[would send] %s%s | %s"
                 % (subject, " +image" if shot else "", body.replace("\n", " | ")))
             continue
+        log_to_session(cfg, "%s | %s" % (subject, body.replace("\n", " | ")))
         ok, detail = notify.send(cfg["notify"], subject, body, attachment=shot)
         # Record what was sent, not just where. Without the subject the log
         # cannot answer "what did it alert about yesterday" without guessing
