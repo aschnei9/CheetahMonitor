@@ -9,7 +9,7 @@ import os
 import time
 
 from . import (archive, camera, disconnect, ncs, notify, paths, plot, roles,
-               signalstats, videocheck)
+               rotor, signalstats, videocheck)
 
 # Set by configure() before any check runs; the runtime files sit beside
 # whichever config.json was chosen, so one checkout can serve several rigs.
@@ -144,18 +144,27 @@ def session_is_closed(session_path):
 SESSION_ALERT_LOG = "cheetahmon_alerts.log"
 
 
-def log_to_session(cfg, text):
+def log_to_session(cfg, text, session=None):
     """Append an alert to a log inside the recording's own folder.
 
     Alerts belong with the data they describe. monitor.log is per-machine and
     gets rotated, reset and left behind; a session's own folder travels to the
     archive, so whoever analyses the recording later can see what the watchdog
     saw at the time without having to find this machine.
+
+    `session` must be the recording the alert is ABOUT. Looking it up here
+    instead was wrong at exactly the moment it matters: find_session picks by
+    modification time, so in the seconds after one recording closes and the
+    next is created the two calls disagree, and a session's closing alerts
+    land in its successor's log - where they describe a recording that folder
+    does not contain, while the archive of the one they belong to is missing
+    them.
     """
     if not cfg.get("alerts_in_session", True):
         return
     try:
-        session = find_session(cfg["data_root"], cfg.get("session"))
+        if not session:
+            session = find_session(cfg["data_root"], cfg.get("session"))
         if not session or not os.path.isdir(session):
             return
         line = "%s  %s\n" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text)
@@ -539,6 +548,9 @@ def evaluate(cfg, state, quiet=False):
     if not session:
         return {"nosession": "no recording session found in %s" % cfg["data_root"]}, lines, notices
     sname = os.path.basename(session)
+    # Remembered so alerts are filed against the recording they describe,
+    # rather than whatever find_session would pick a moment later.
+    state["examined_session"] = session
     lines.append("session %s" % sname)
 
     # A session Cheetah closed properly is finished, not failing. Checking a
@@ -1227,6 +1239,23 @@ def check_camera(cfg, state, quiet=False):
             cstate["previous"] = {"stem": stem, "static": _b64(static),
                                   "video": target["video"]}
 
+
+    # --- is the rotor actually turning? -----------------------------------
+    # Runs on the same finished chunk, but answers a different question:
+    # the camera checks above ask whether the VIEW is still trustworthy,
+    # this asks whether the thing in view is moving when it is told to.
+    try:
+        sess_path = state.get("examined_session")
+        csc39 = None
+        if sess_path:
+            cand = os.path.join(sess_path, "CSC39.ncs")
+            csc39 = cand if os.path.exists(cand) else None
+        rprobs, rlines = rotor.check(cfg, state, root, target, csc39,
+                                     cfg["camera"]["ffmpeg"])
+        problems.update(rprobs)
+        lines.extend(rlines)
+    except Exception as exc:
+        lines.append("rotor: check failed (%s: %s)" % (type(exc).__name__, exc))
     cstate["last_checked_stem"] = stem
     cstate["last_sync_metrics"] = metrics
     return problems, lines
@@ -1387,7 +1416,8 @@ def run_once(cfg, state, send=True, quiet=False):
             log("[would send] %s%s | %s"
                 % (subject, " +image" if shot else "", body.replace("\n", " | ")))
             continue
-        log_to_session(cfg, "%s | %s" % (subject, body.replace("\n", " | ")))
+        log_to_session(cfg, "%s | %s" % (subject, body.replace("\n", " | ")),
+                       session=state.get("examined_session"))
         ok, detail = notify.send(cfg["notify"], subject, body, attachment=shot)
         # Record what was sent, not just where. Without the subject the log
         # cannot answer "what did it alert about yesterday" without guessing

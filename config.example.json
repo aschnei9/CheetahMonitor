@@ -111,7 +111,24 @@
       "consensus_min_tile_px": 120
     },
     "reference_chunk": "session_start",
-    "subdir": "auto"
+    "subdir": "auto",
+    "rotor": {
+      "enabled": true,
+      "log_subdir": "rotor_logs",
+      "fallback_to_csc39": true,
+      "sample_frames": 300,
+      "width": 320,
+      "height": 180,
+      "min_frames": 60,
+      "min_ring_px": 200,
+      "inner_frac": 0.25,
+      "outer_frac": 0.75,
+      "edge_guard_s": 1.5,
+      "min_samples_per_phase": 20,
+      "idle_floor": 0.15,
+      "min_ratio": 2.0,
+      "confirmations": 2
+    }
   },
   "notify_on_session_end": true,
   "console_banner": {

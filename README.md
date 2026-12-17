@@ -307,6 +307,88 @@ catches it. Across twelve injected faults (shifts to 20 px, rotations 2°–45°
 a 180° flip, occlusion) all twelve alert while the unchanged scene stays
 silent.
 
+## Is the rotor actually turning?
+
+The rotor is a white bar sweeping the arena on a ~61 s cycle: 31 s driven,
+30 s idle, alternating direction. Everything upstream can look perfectly
+healthy while it is jammed -- the controller goes on commanding, the drive
+signal goes on switching, CSC39 records a textbook square wave. Only the
+video knows whether the bar moved.
+
+So the test is a comparison, not a measurement: scene motion in an annulus
+around the hub during the windows the rotor was **commanded** to spin,
+against the windows it was commanded to rest.
+
+```json
+"camera": { "rotor": {
+  "enabled": true, "log_subdir": "rotor_logs", "fallback_to_csc39": true,
+  "sample_frames": 300, "width": 320, "height": 180,
+  "inner_frac": 0.25, "outer_frac": 0.75,
+  "edge_guard_s": 1.5, "min_samples_per_phase": 20,
+  "min_ratio": 2.0, "confirmations": 2
+}}
+```
+
+### Why a ratio
+
+Two things make this workable in a cage full of other movement.
+
+**The annulus.** The bar sweeps a band around the hub; the animal spends
+most of its time at the wall and on the floor. Restricting to that band does
+not exclude the animal, but it weights the measurement towards the rotor.
+
+**The ratio.** Whatever else is moving contaminates the driven and idle
+windows roughly equally, because they interleave on a one-minute cycle.
+Dividing cancels most of it. An absolute motion threshold could not: it
+would have to be low enough for a quiet cage, and would then read a busy one
+as healthy no matter what the rotor did.
+
+### Where the commanded windows come from
+
+The rotor controller writes its own log (`rotor_logs/`), one row per
+`spin_start` and `spin_end`, on an NTP-synced clock -- **the same clock the
+camera stamps frames with**. So the command and the video need no conversion
+to line up, and the acquisition PC's clock does not enter the comparison at
+all. That log is the command; the video is the reality.
+
+When the log is unavailable the windows are read from CSC39 instead, which
+is the same command as the recording saw it. That path does carry a clock
+conversion (Cheetah stamps local time, the camera true UTC), so it is tested
+against the log rather than assumed: measured offset **-1.9 s**, where a
+phase error would show as ~30 s.
+
+### Measured
+
+Across 22 chunks of two sessions where the rotor demonstrably spun (303 and
+96 logged cycles, confirmed on video):
+
+```
+driven motion   4.9 - 8.7        idle motion   0.6 - 2.8
+ratio           2.68 - 12.37     median ~8.6
+```
+
+There is no recorded example of a stuck rotor, so the positive control is
+built by permutation: the chunk's own motion values with the labels
+scrambled, which is exactly "the scene moved, but not in time with the
+command". That null sits at median 1.03 with a tail to 5.03 across 110
+shuffles. At `min_ratio` 2.0 no healthy chunk is misread, and a single
+scrambled chunk is caught 83% of the time -- so two consecutive chunks miss
+about 3% of the time, against a worst healthy chunk 1.34x clear of the
+limit.
+
+A phase inverted by half a cycle -- what `driven_edge` set the wrong way
+round would look like -- reads 0.16 and is rejected outright.
+
+### Occlusion
+
+Occlusion is the expected condition, not the exception: the animal, bedding,
+dirt on the lens, the tether. A chunk whose arena cannot be located, or
+which has too few samples in either phase, is reported as **unjudgeable**
+and **resets** the confirmation counter -- it is never quietly counted as
+healthy, and never accumulates towards an alert. A verdict must repeat over
+`confirmations` consecutive judgeable chunks, so an alert means roughly ten
+minutes of the bar failing to move while being told to.
+
 ## Re-referencing mid-recording
 
 Baselines come from the opening minutes of a recording, and the camera's
