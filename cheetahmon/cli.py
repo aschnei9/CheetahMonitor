@@ -5,10 +5,10 @@ import os
 import sys
 import time
 
-from . import camera, core, notify, paths
+from . import camera, core, ncs, notify, paths
 from .version import __version__
 
-COMMANDS = ("run", "once", "status", "test", "check", "reset")
+COMMANDS = ("run", "once", "status", "test", "check", "reset", "rebaseline")
 
 
 def load_settings(explicit_config):
@@ -161,6 +161,72 @@ def cmd_reset(state, what):
     return 0
 
 
+def cmd_rebaseline(cfg, state, keep_camera=False):
+    """Re-reference the live session from now, without touching the recording.
+
+    Cheetah is never involved: the monitor only ever opens its files shared
+    for reading. What changes is the watchdog's idea of normal.
+
+    A plain `reset` is not enough here. Baselines are taken from the opening
+    minutes of a recording, so clearing them only makes the next check read
+    the same opening again. When that opening is the problem - someone was
+    still adjusting the rig - the reference has to be pinned to a later
+    point, and that is what this records.
+    """
+    session = core.find_session(cfg["data_root"], cfg.get("session"))
+    if not session:
+        print("No session found under %s" % cfg["data_root"])
+        return 1
+    if core.session_is_closed(session):
+        print("%s is already closed - nothing to re-reference." % sname)
+        return 1
+
+    sname = os.path.basename(session.rstrip("/" + os.sep))
+    chans = core.active_channels(session, cfg.get("channels"))
+    if not chans:
+        print("No active channels in %s" % sname)
+        return 1
+
+    # Mark the point in Cheetah's own clock, read from the data rather than
+    # from this machine's wall clock: the two use different conventions and
+    # the recording's own timestamps cannot be wrong about themselves.
+    newest = 0
+    for path in chans.values():
+        total = ncs.record_count(os.path.getsize(path)) - 1
+        ts, _ = ncs.read_window(path, max(0, total - 1), 1)
+        if ts:
+            newest = max(newest, ts[0])
+    if not newest:
+        print("Could not read a timestamp from %s" % sname)
+        return 1
+
+    entry = state.setdefault("sessions", {}).setdefault(sname, {})
+    entry["baseline_after_us"] = newest
+    entry["baselines"] = {}
+    entry.pop("pending", None)
+    entry.pop("disconnect", None)
+    state.pop("active_alerts", None)
+    if not keep_camera:
+        # Clearing alone would only make the next check re-pick the earliest
+        # chunk of this session, which is the one to get away from. Pin the
+        # reference forward so it waits for video recorded after this moment.
+        state.pop("camera", None)
+        cam = state.setdefault("camera", {})
+        cam["reference_after"] = dt.datetime.now().replace(microsecond=0).isoformat()
+        cam["reference_after_session"] = sname
+    core.save_json(core.STATE_PATH, state)
+
+    when = core.ts_to_local(newest).strftime("%H:%M:%S")
+    core.log("rebaseline: %s from %s (%d channels)" % (sname, when, len(chans)))
+    print("%s: baselines will be rebuilt from %s onward (%s)."
+          % (sname, when, ", ".join(sorted(chans))))
+    print("Cleared pending faults%s. The recording is untouched."
+          % ("" if keep_camera else " and the camera reference"))
+    print("Expect 'baseline pending' until %g min of data accumulate past that "
+          "point." % cfg["baseline_minutes"])
+    return 0
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         prog="cheetah-monitor",
@@ -170,12 +236,16 @@ def build_parser():
                     help="run: loop forever (default). once: a single pass. "
                          "status: read and print, send nothing. test: send a test "
                          "alert. check: validate config and exit. reset: clear "
-                         "stored baselines.")
+                         "stored baselines. rebaseline: re-reference the live "
+                         "session from now, leaving the recording untouched.")
     ap.add_argument("--config", metavar="PATH",
                     help="config.json to use (default: ./config.json, or beside "
                          "the package; $%s also honoured)" % paths.ENV_CONFIG)
     ap.add_argument("--what", default="all", choices=("all", "baselines", "camera"),
                     help="for 'reset': which references to clear (default: all)")
+    ap.add_argument("--keep-camera", action="store_true",
+                    help="for 'rebaseline': leave the camera reference scene "
+                         "alone (default: clear it too)")
     ap.add_argument("--interval", type=float, metavar="MIN",
                     help="override check_interval_minutes for 'run'")
     ap.add_argument("--version", action="version", version="cheetah-monitor " + __version__)
@@ -200,6 +270,8 @@ def main(argv=None):
 
     if args.command == "reset":
         return cmd_reset(state, args.what)
+    if args.command == "rebaseline":
+        return cmd_rebaseline(cfg, state, keep_camera=args.keep_camera)
     if args.command == "status":
         core.run_once(cfg, state, send=False, quiet=False)
         return 0

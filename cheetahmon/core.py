@@ -323,9 +323,29 @@ def find_onset(path, cfg, fs, abv, total):
     return 0, sds
 
 
-def build_baseline(path, cfg):
-    """Reference stats for a channel, taken from its first `baseline_minutes`
-    of real signal - measured from channel onset, not from file start."""
+def record_at(path, ts_us):
+    """Record index holding Cheetah timestamp `ts_us`, clamped to the file."""
+    total = ncs.record_count(os.path.getsize(path)) - 1
+    if total <= 0:
+        return 0
+    first, _ = ncs.read_window(path, 0, 1)
+    if not first:
+        return 0
+    idx = int((ts_us - first[0]) / RECORD_PERIOD_US)
+    return max(0, min(idx, total))
+
+
+def build_baseline(path, cfg, start_record=None):
+    """Reference stats for a channel, taken from `baseline_minutes` of real
+    signal - measured from channel onset, not from file start.
+
+    `start_record` overrides that: the baseline is taken from there instead.
+    Used when the opening of a recording is known to be unusable - someone
+    was still working on the rig - so the reference has to come from a later
+    stretch. The onset search is skipped in that case: a channel that is
+    already running cannot "come online", and searching would only find the
+    original start again.
+    """
     hdr = ncs.read_header(path)
     fs = ncs.sample_rate(hdr)
     abv = ncs.adbitvolts(hdr)
@@ -337,7 +357,10 @@ def build_baseline(path, cfg):
     n_chunks = max(1, int(cfg["baseline_chunks"]))
 
     total = ncs.record_count(os.path.getsize(path)) - 1
-    onset, profile = find_onset(path, cfg, fs, abv, total)
+    if start_record is None:
+        onset, profile = find_onset(path, cfg, fs, abv, total)
+    else:
+        onset = max(0, min(int(start_record), total))
     settle = onset + settle
     if total < settle + span:
         return None
@@ -382,10 +405,14 @@ def build_baseline(path, cfg):
         "chunks": len(sds),
         "onset_record": onset,
         "onset_seconds": onset * RECORD_PERIOD_US / 1e6,
+        "manual_start": start_record is not None,
         # An "idle" channel never carried real signal during the search window.
         # It is still watched for change, but a later rise is read as a late
-        # start rather than a fault.
-        "idle": (med / lsb) < cfg["thresholds"]["idle_sd_adu"] and onset == 0,
+        # start rather than a fault. A hand-placed start says the channel was
+        # already running, so the idle reading cannot apply.
+        "idle": (start_record is None
+                 and (med / lsb) < cfg["thresholds"]["idle_sd_adu"]
+                 and onset == 0),
     }
 
 
@@ -610,17 +637,24 @@ def evaluate(cfg, state, quiet=False):
     # has enough post-onset signal to baseline on a later pass.
     baselines = dict(sess_state.get("baselines") or {})
     newly = []
+    # A hand-placed start point, set by the `rebaseline` command when the
+    # opening of a recording is known to be unusable.
+    after_us = sess_state.get("baseline_after_us")
     for c, p in sorted(chans.items()):
         if c in baselines:
             continue
-        b = build_baseline(p, cfg)
+        sr = record_at(p, after_us) if after_us else None
+        b = build_baseline(p, cfg, sr)
         if b:
             baselines[c] = b
             newly.append("%s%s" % (c, (" (onset +%.0fs)" % b["onset_seconds"])
                                    if b["onset_record"] else ""))
     if newly:
-        lines.append("baseline captured from first %g min of signal: %s"
-                     % (cfg["baseline_minutes"], ", ".join(newly)))
+        lines.append("baseline captured from %g min of signal%s: %s"
+                     % (cfg["baseline_minutes"],
+                        " after the hand-set start point" if after_us
+                        else " from the start of the recording",
+                        ", ".join(newly)))
     pending = [c for c in chans if c not in baselines]
     if pending:
         lines.append("baseline pending: %s" % ", ".join(sorted(pending)))
@@ -840,6 +874,14 @@ def check_camera(cfg, state, quiet=False):
 
     # A reference belongs to one session AND one animal folder; either
     # changing means the old scene is no longer the right comparison.
+    # A hand-set reference point belongs to the session it was set in. It
+    # must not survive into the next recording, where the opening is normal
+    # again and deferring the reference would only blind the camera checks.
+    if cstate.get("reference_after") and cstate.get("reference_after_session") != sess_name:
+        cstate.pop("reference_after", None)
+        cstate.pop("reference_after_session", None)
+        lines.append("camera: hand-set reference point cleared - new session")
+
     ref = cstate.get("reference") or {}
     if ref and (ref.get("session") != sess_name or ref.get("camdir") != root):
         for key in ("reference", "previous", "last_checked_stem", "last_sync_metrics"):
@@ -911,6 +953,19 @@ def check_camera(cfg, state, quiet=False):
     ref_target = None
     if ref_choice == "session_start":
         sess_start = camera.parse_stamp(sess_name) if sess_name else None
+        # A hand-set point takes precedence over the session start, for the
+        # same reason the ephys baseline has one: if the opening of the
+        # recording was spent adjusting the camera, the first chunk of the
+        # session is the worst possible reference. Only chunks that STARTED
+        # after the point qualify - one that merely finished after it still
+        # contains the disturbance.
+        pinned = cstate.get("reference_after")
+        if pinned:
+            try:
+                at = dt.datetime.fromisoformat(pinned)
+                sess_start = max(sess_start, at) if sess_start else at
+            except (TypeError, ValueError):
+                pass
         if sess_start:
             later = [c for c in finished if c["started"] and c["started"] >= sess_start]
             ref_target = later[0] if later else None
@@ -920,8 +975,10 @@ def check_camera(cfg, state, quiet=False):
             # for one. Falling back to an older chunk would silently measure
             # today against yesterday's cage - which is exactly what happened
             # before this guard existed.
-            lines.append("camera: no chunk yet from this session - "
-                         "deferring the reference scene")
+            lines.append("camera: no chunk yet from %s - deferring the "
+                         "reference scene"
+                         % ("the hand-set start point" if cstate.get("reference_after")
+                            else "this session"))
             cstate["last_checked_stem"] = None
             return problems, lines
         if ref_target is None:

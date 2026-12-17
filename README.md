@@ -307,6 +307,41 @@ catches it. Across twelve injected faults (shifts to 20 px, rotations 2°–45°
 a 180° flip, occlusion) all twelve alert while the unchanged scene stays
 silent.
 
+## Re-referencing mid-recording
+
+Baselines come from the opening minutes of a recording, and the camera's
+reference scene from its first chunk. That is right when a recording starts
+clean. It is wrong when the opening was spent adjusting the rig: the
+disturbance becomes the definition of normal, and every later check is
+measured against it.
+
+```
+cheetah-monitor rebaseline              # re-reference from now
+cheetah-monitor rebaseline --keep-camera
+```
+
+This never touches the recording. Cheetah is not involved at all -- the
+monitor only ever opens its files shared for reading. What changes is the
+watchdog's idea of normal.
+
+`reset` is not a substitute. It clears the stored baselines, so the next
+check simply reads the same opening minutes again and arrives at the same
+answer. `rebaseline` instead **pins a start point**, recorded in Cheetah's
+own timestamps read from the data rather than from this machine's wall clock
+(the two use different conventions). From then on:
+
+* baselines are taken from `baseline_minutes` of signal **after** that point,
+  and the onset search is skipped -- a channel already running cannot come
+  online, and searching would only find the original start again;
+* the camera reference waits for a chunk that **started** after that point;
+  one that merely finished after it still contains the disturbance;
+* pending faults and the camera reference are cleared, so a half-confirmed
+  alert from the disturbed stretch cannot fire afterwards.
+
+Expect `baseline pending` and `deferring the reference scene` for a few
+minutes while enough clean data accumulates. The pin belongs to the session
+it was set in and is dropped when the next recording starts.
+
 ## Archiving finished sessions
 
 With `archive.enabled`, a session is copied to `archive.dest_root` once it is
